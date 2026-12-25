@@ -101,6 +101,7 @@ class Hooks(unittest.TestCase):
     def test_manual_roundtrip_and_no_overwrite(self):
         output = self.send(prompt=h.MANUAL, model="pirten/test")
         ctx = output["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(h.OPTIONAL_FIELDS[0], ctx)
         url = re.search(r"codex://[^)]+", ctx).group(0)
         params = parse_qs(urlparse(url).query)
         self.assertEqual(params["path"], [str(self.cwd)])

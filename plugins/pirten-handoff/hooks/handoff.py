@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/magpie-handoff/scripts"))
-from relay import FIELDS, ID, new_chat, save
+from relay import FIELDS, OPTIONAL_FIELDS, ID, new_chat, save
 
 REQUESTS = 72
 TOKENS = 180_000
@@ -78,7 +78,7 @@ def guidance(count, tokens, link, auto, model, manual=False):
     how = (f"此次提醒允许尝试一次自动交接，仅本轮有效。先核实用户确实在本会话亲自发送过整条授权消息"
            f"「{ARM}」且没有撤销、没有待处理的新输入。仅当仍有未完成的已授权工作、用户没有要求停下、"
            f"可以确定当前本地项目、相同目录及模型 {model}，并且 App 提供创建对话工具时，"
-           "先按 $magpie-handoff 的说明把五项摘要用 relay.py save 落盘并核验。"
+           "先按 $magpie-handoff 的说明把五项必填摘要和可选的已启用 Skills 行用 relay.py save 落盘并核验。"
            "成功后，使用 Codex App 的 mcp__codex_app__create_thread 仅创建一次相同项目和目录的本地新对话，明确指定原模型。"
            "首条消息用 save 返回的 prompt 加原授权边界，不携带自动交接授权，不引用尚未生成的文件。"
            "让新会话核对实际进度后继续。核对工具返回的会话 ID 后报告链接并停止旧会话。"
@@ -94,6 +94,7 @@ def guidance(count, tokens, link, auto, model, manual=False):
             + TITLE + "\n" + "\n".join("- " + f + "　" + hint for f, hint in zip(FIELDS, (
                 "原目标与通过标准", "列出已改文件和关键函数", "已执行的命令、结果与未测项",
                 "剩余任务和首个具体操作", "用户限制、已有改动和排查结论")))
+            + "\n- " + OPTIONAL_FIELDS[0] + "　本轮实际读取或使用的 Skill 名称，没有就写‘无’。"
             + "\n[打开同目录的新对话](" + link + ")")
 
 
@@ -111,7 +112,7 @@ def finish(message, note, link, tid, turn, cwd):
     except FileExistsError:
         return {}
     except (ValueError, OSError, subprocess.SubprocessError):
-        return {"systemMessage": "五项摘要格式、目录或 Git 检查失败，未完成保存。请保留回复并手动核对。"}
+        return {"systemMessage": "交接摘要格式、目录或 Git 检查失败，未完成保存。请保留回复并手动核对。"}
     notice = f"交接摘要已保存到 {note}"
     if link not in (message or ""):
         notice += "\n" + link

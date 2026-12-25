@@ -51,9 +51,11 @@ class Relay(unittest.TestCase):
         self.assertIn(saved["file"], saved["prompt"])
         self.assertIn(saved["sha256"], saved["prompt"])
         self.assertIn("全局 AGENTS.md", saved["prompt"])
-        self.assertIn("交接摘要中列出的已启用 Skills", saved["prompt"])
+        self.assertIn("交接摘要中", saved["prompt"])
         self.assertIn("local-dev-flow", saved["prompt"])
         self.assertIn("ui-design-toolkit", saved["prompt"])
+        self.assertIn("已启用 Skills", saved["prompt"])
+        self.assertIn("不能替代当前规则、权限或 Skill 内容", saved["prompt"])
         self.assertIn("历史对话只作进度证据", saved["prompt"])
         self.assertNotIn("运行测试", saved["link"])
         result = self.check(saved)
@@ -90,6 +92,17 @@ class Relay(unittest.TestCase):
             self.cli("save", body=invalid, ok=False)
         self.cli("save", "--repo", "..", body=SUMMARY, ok=False)
         self.assertFalse(self.home.exists())
+
+    def test_optional_active_skills_field_is_backward_compatible(self):
+        body = SUMMARY + "- 已启用 Skills　magpie-handoff, local-dev-flow\n"
+        saved = self.cli("save", body=body)
+        self.assertEqual(body.strip(), self.check(saved)["summary"])
+        self.cli("save", body=body + "- 已启用 Skills　ui-design-toolkit\n", ok=False)
+        self.cli("save", body=SUMMARY + "- 已启用 Skills　　\n", ok=False)
+
+    def test_blank_required_or_optional_field_is_rejected(self):
+        self.cli("save", body=SUMMARY.replace("- 下一步　运行测试并检查当前目录", "- 下一步"), ok=False)
+        self.cli("save", body=SUMMARY + "- 已启用 Skills\n", ok=False)
 
     @unittest.skipUnless(shutil.which("git"), "Git required")
     def test_changed_git_status_prevents_claim(self):
