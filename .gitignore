@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+*.db*
+*.sqlite*
+*.claimed
+*.jsonl
+HANDOFF*.md
+.local/

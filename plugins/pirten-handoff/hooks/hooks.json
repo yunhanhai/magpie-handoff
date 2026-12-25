@@ -1,0 +1,49 @@
+{
+  "description": "仅处理通过 Magpie 使用 Pirten 的本地 Codex Desktop 主会话。",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python.exe -I -B \"${PLUGIN_ROOT}/hooks/handoff.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python.exe -I -B \"${PLUGIN_ROOT}/hooks/handoff.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python.exe -I -B \"${PLUGIN_ROOT}/hooks/handoff.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python.exe -I -B \"${PLUGIN_ROOT}/hooks/handoff.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

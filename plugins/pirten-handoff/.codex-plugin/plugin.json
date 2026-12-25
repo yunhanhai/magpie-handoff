@@ -1,0 +1,11 @@
+{
+  "name": "pirten-handoff",
+  "version": "0.2.0",
+  "skills": "./skills/",
+  "description": "Windows Codex 桌面端的 Pirten 会话交接提醒。默认生成续接链接，自动新建对话需要单独授权。",
+  "interface": {
+    "displayName": "Pirten 会话交接",
+    "shortDescription": "按请求次数和输入上下文提示交接，按会话单独保存摘要。",
+    "category": "Developer Tools"
+  }
+}

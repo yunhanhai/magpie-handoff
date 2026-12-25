@@ -1,0 +1,4 @@
+interface:
+  display_name: "Magpie 会话交接"
+  short_description: "保存 Codex 长任务进度，核验交接文件并在新会话中安全接手"
+  default_prompt: "请用 $magpie-handoff 保存当前任务进度，并生成同目录新会话的续接入口。"
