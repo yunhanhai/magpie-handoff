@@ -1,15 +1,23 @@
-# Pirten 会话交接 · Codex Desktop 试用版 0.2.0
+# Pirten 会话交接 · Codex Desktop 试用版 0.3.0
 
 用于 Windows 上经 Magpie 使用 Pirten 的本地桌面主会话。用量达到 **72 次模型请求尝试或最近一次输入 180,000 tokens** 时，在工具完成或下一条用户消息到来时提示模型整理进度。两项都是预警值，按用户描述的 100 次和 250K 上限留出余量，服务端的统计规则未经独立核实。
 
+## 已经中断，只有旧会话链接
+
+已安装独立 Skill 时，在同一项目的新对话里发送下方消息，并将占位文本替换为旧会话的实际链接。无需等 Hook 触发。
+
+> 请用 $magpie-handoff 继续 codex://threads/旧会话ID 。先核对原始要求、最新决定、当前项目规则、已启用的 Skills 和实际改动，确认旧会话及子代理已停止写入，再从第一个未完成步骤继续。保留原授权边界，分别说明已验证和未验证的部分。
+
+这条路径需要当前 App 能读取旧会话。只有交接文件时，使用保存时生成的提示词，先只读检查，再按需登记接手。
+
 ## Skill 的位置与安装
 
-仓库同时包含 Codex 插件和独立的 `magpie-handoff` Skill。插件打包副本位于 `plugins/pirten-handoff/skills/magpie-handoff/`。本机实际维护的 Skill 源目录与 `local-dev-flow`、`ui-design-toolkit` 放在同一父目录，默认是 `D:\myTool\agent-skills\magpie-handoff\skills\magpie-handoff`。用户 Skill 目录只联接到这个源目录，避免继续使用项目工作区里的孤立副本。发布插件前应把源目录同步回本仓库的打包副本并运行测试。
+仓库同时包含 Codex 插件和独立的 `magpie-handoff` Skill。只需要通过链接或摘要接手时，可单独使用 Skill。需要请求计数和阈值预警时，请安装插件并审阅 Hook。
 
-在 Windows 的本地源码目录中，可以建立目录联接，让用户 Skill 目录直接跟随源码更新：
+单独安装时，在仓库根目录运行以下 PowerShell 命令，把用户 Skill 目录联接到当前源码。若已有联接，请先核对它指向的源目录。若平时与 `local-dev-flow` 和 `ui-design-toolkit` 一起维护独立源码，请让联接指向统一源目录，并在发布前同步插件内的打包副本。
 
 ```powershell
-$skillSource = (Resolve-Path -LiteralPath 'D:\myTool\agent-skills\magpie-handoff\skills\magpie-handoff').Path
+$skillSource = (Resolve-Path -LiteralPath './plugins/pirten-handoff/skills/magpie-handoff').Path
 $skillRoot = Join-Path $env:USERPROFILE '.agents\skills'
 New-Item -ItemType Directory -Path $skillRoot -Force | Out-Null
 $target = Join-Path $skillRoot 'magpie-handoff'
@@ -19,17 +27,21 @@ if (Test-Path -LiteralPath $target) {
 New-Item -ItemType Junction -Path $target -Target $skillSource | Out-Null
 ```
 
-独立 Skill 的创建和校验遵循 Codex 的 `skill-creator` 流程。`skill-creator` 位于 `~/.codex/skills/.system/skill-creator`，它是创建和校验工具，不是这三个 Skill 的运行时安装目录。校验命令是 `python -X utf8 -B ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py <skill-directory>`。当前三个 Skill 的源目录分别位于 `D:\myTool\agent-skills\local-dev-flow\skills\local-dev-flow`、`D:\myTool\agent-skills\ui-design-toolkit\skills\ui-design-toolkit` 和 `D:\myTool\agent-skills\magpie-handoff\skills\magpie-handoff`。
+用 `skill-creator` 校验独立 Skill 时，在同一 PowerShell 会话中执行下列命令。
+
+```powershell
+python -X utf8 -B "$HOME/.codex/skills/.system/skill-creator/scripts/quick_validate.py" $skillSource
+```
 
 ## 先做一次手动测试
 
 1. 确认 App 能调用 `python.exe`，需要 Python 3.9 或更新版本，仅使用标准库。本机测试时 Codex 自带程序版本为 `0.180.0-alpha.5.1`，Hooks 功能已开启。
-2. [在本机打开插件详情](codex://plugins/pirten-handoff?marketplacePath=D%3A%5C%E5%B7%A5%E4%BD%9C%5C%E6%83%B3%E6%B3%95%5Ccodex-pirten-handoff%5C.agents%5Cplugins%5Cmarketplace.json)，选择安装。若链接未打开，或目录已移动，使用下方命令安装。两种方式选一种。
-3. 在 App 的 **Settings → Hooks** 或输入框的 **Review hooks** 中，逐项审阅本插件的四个 Hook 和执行脚本。确认与本地源码一致后再信任。更新脚本后可能需要重新审阅。不要同时为桌面端启用朋友脚本中的自动交接逻辑。
+2. 在仓库根目录运行下方安装命令。已有相同版本的插件时，直接核对安装状态。
+3. 在 App 的 **Settings → Hooks** 或输入框的 **Review hooks** 中，逐项审阅本插件的六个 Hook 和执行脚本。确认与本地源码一致后再信任。更新脚本后可能需要重新审阅。不要同时为桌面端启用其他脚本中的自动交接逻辑。
 4. 在一个新的本地项目对话中选择 `pirten-fix/…` 或 `pirten/…` 模型，单独发送 `立即生成 Pirten 交接`。这会消耗一次或多次真实模型请求。
 5. 等当前回复结束。确认有五项必填摘要、（如适用）“已启用 Skills”行和写入成功提示，再打开答复中的新对话链接。核对工作目录、模型、权限和预填内容后手动发送。链接只预填文字，不能锁定模型。若链接未打开、摘要缺失或文件无法读取，可直接复制摘要到同项目的新对话。确认新对话能复述当前进度后再继续工作。
 
-### 备用安装命令
+### 本地安装命令
 
 在 PowerShell 中进入包含本文件的市场根目录。以下命令会改变当前用户的 Codex 插件配置。先备份现有配置，若已有同名市场，先核对来源。请确保 CLI 与 App 使用同一个 `CODEX_HOME`。本机安装时可以使用正在运行的 App 自带的 codex.exe。
 
@@ -60,17 +72,19 @@ if ($LASTEXITCODE -ne 0) { throw '请检查本地市场路径' }
 
 ## 适用范围与限制
 
-- 检查会话记录中的桌面来源、主会话、工作目录、Magpie 供应商和事件中的模型前缀。该检查依赖本机别名约定，若将相同别名改指其他站点，需要同步更改筛选规则。使用其他模型时不会注入提示或存储计数。共享 Codex 配置的 CLI 及其他模型仍可能有运行 Python 做筛选的开销。无需改动 AGENTS.md、Magpie、Claude Code 或朋友的脚本。
-- `PostModelRequest` 记录 sampling 请求，以请求 ID 和尝试序号去重，重试分开计算。输入直接取最近一次 `input_tokens`，不跨请求相加，不重复加缓存。每次提交消息时，从本地 Magpie 的 `~/.config/magpie/usage.jsonl` 末尾最多读取 16 MiB，筛选同会话、指定别名、`free.pirten.com` 和 `/v1/responses` 的记录，用较大计数补足已有会话。日志缺失、会话标识变化、压缩、重试和路由切换均可能使本地估算与服务端有差异。
+- 检查会话记录中的桌面来源、主会话、工作目录、Magpie 供应商和事件中的模型前缀。该检查依赖本机别名约定，若将相同别名改指其他站点，需要同步更改筛选规则。使用其他模型时不会注入提示或存储计数。共享 Codex 配置的 CLI 及其他模型仍可能有运行 Python 做筛选的开销。无需改动 AGENTS.md、Magpie、Claude Code 或其他交接脚本。
+- `PostModelRequest` 按每次请求尝试计数。相同请求 ID 和尝试序号只计一次，不同重试分别计算。缺少请求 ID 时仍计数，无法去重。每次提交消息时，从本机 Magpie 的 `~/.config/magpie/usage.jsonl` 末尾最多读取 16 MiB，筛选同会话、指定别名、`free.pirten.com` 和 `/v1/responses` 的记录。日志计数和 Hook 计数取较大值。缺失事件、重试、路由变化和日志截断均可能造成偏差。
+- 子代理与主线程可共享会话 ID。`SubagentStart` 和 `SubagentStop` 记录开始与停止，插件把可识别的子代理请求纳入总数并单独列出。输入长度只看主线程最近的 `input_tokens`，补计时从主线程记录末尾最多读取 1 MiB。不会把共享日志最后一行当作主线程输入。缺少线程标识、记录或模型前缀时，子代理可能漏计。一次汇总答复可能涉及多次请求，插件无法确认供应商的额度算法。
+- 当提醒触发且仍有子代理未报告停止时，本次只给手动入口，消耗已登记的一次授权。先核实写入状态，再让新对话接手。由 App 创建的本地独立对话可再次预警，需单独授权自动交接。
 - `PostToolUse` 和 `UserPromptSubmit` 可向模型追加交接提示。同一轮最多提示一次。若最后一次请求才越线且之后没有工具调用，`Stop` 只给出提醒。大段输出、网络失败和服务器提前拒绝均可能导致来不及交接，插件无法硬性拦截请求或在 HTTP 400 后恢复未写入的进度。
-- 手动模式依赖模型在最后答复中生成约定标题、五项完整摘要，以及按需附加的“已启用 Skills”行。`Stop` 只写入符合格式且正文不超过 12,000 字符的摘要。每轮独立保存，已有文件不覆盖。项目根目录的 `HANDOFF.md` 保持原样。自动创建时首条消息直接包含摘要，可能没有对应的本地摘要文件。
-- 计数库与摘要保存在 `$PLUGIN_DATA/<会话 ID>/`，本机默认目录为 `~/.codex/plugins/data/pirten-handoff-handoff-local/`。摘要为本地明文，可能包含项目细节。链接含本地路径，分享前请检查。脚本不自行联网，发送给模型的内容仍会通过当前供应商处理。
+- 手动模式依赖模型在最后答复中生成约定标题、五项完整摘要，以及按需附加的“已启用 Skills”行。`Stop` 只写入符合格式且正文不超过 12,000 字符的摘要。每轮独立保存，已有文件不覆盖。项目根目录的 `HANDOFF.md` 保持原样。自动模式要求模型先调用 `relay.py save` 保存到 `$CODEX_HOME/magpie-handoff/`，用 `check` 校验后再发送带文件路径和 SHA256 的提示词。读写接手前用 `check --claim` 登记，只读验收不登记。
+- 计数库与手动模式的摘要保存在 `$PLUGIN_DATA/<会话 ID>/`，本机默认目录为 `~/.codex/plugins/data/pirten-handoff-handoff-local/`。摘要为本地明文，可能包含项目细节。链接含本地路径，分享前请检查。脚本不自行联网，发送给模型的内容仍会通过当前供应商处理。
 - 可在插件列表中停用或卸载。使用命令行卸载时，沿用上面的 `$codexExe`，运行 `& $codexExe plugin remove 'pirten-handoff@handoff-local'`。确认市场没有其他插件在用后，可运行 `& $codexExe plugin marketplace remove handoff-local`。卸载前保留所需摘要，勿删除其他插件数据。
 
 ## 已验证的范围
 
-在市场根目录运行 `python -I -B -m unittest discover -s tests -v`。10 项测试覆盖来源筛选、阈值、重复事件、日志补计、链接、文件保护、自动提示和撤销等。
+在市场根目录运行 `python -X utf8 -I -B -m unittest discover -s tests -v`。27 项测试覆盖来源筛选、阈值、重复事件、日志补计、链接、文件保护、接手冲突、自动提示、撤销、主线程与子代理输入隔离、续接后的再次预警等。
 
-另在隔离的临时 CODEX_HOME 中，使用本机 App 自带的插件管理器及 App Server，通过标准输入输出模拟桌面客户端，模型响应来自本机 HTTP 测试服务。验证了安装、信任前后状态、四个 Hook、182,000 tokens 触发、手动触发、按轮次保存、链接参数解码、一次性自动提示和星驰模型名排除。未操作真实侧边栏，未验证实际点击、真实模型遵循格式的成功率、自动建聊和 Pirten 服务端上限。
+在隔离的临时 CODEX_HOME 中，使用 App 自带的插件管理器及 App Server，通过标准输入输出模拟桌面客户端，模型响应来自本机 HTTP 测试服务。验证了安装、六个 Hook 的识别与信任状态、182,000 tokens 触发、工具完成后提醒、手动触发、按轮次保存、链接解码与回读、一次性自动提示和其他模型排除。子代理归属另用测试事件回放。真实 App 的独立新对话曾完成只读续接验收。尚未验证正式环境下临界值触发后自动建聊、发送、接手的完整流程，也未确认供应商上限。
 
-[官方 Hook 事件与审阅说明](https://developers.openai.com/codex/hooks/) · [桌面端深层链接参数](https://developers.openai.com/codex/app/commands/#deep-links) · [手动安装插件与生命周期 Hook](https://developers.openai.com/plugins/build/plugins/#bundled-mcp-servers-and-lifecycle-hooks)
+[官方子代理说明](https://learn.chatgpt.com/docs/agent-configuration/subagents) · [官方 Hook 事件与审阅说明](https://learn.chatgpt.com/docs/hooks) · [桌面端深层链接参数](https://developers.openai.com/codex/app/commands/#deep-links) · [手动安装插件与生命周期 Hook](https://developers.openai.com/plugins/build/plugins/#bundled-mcp-servers-and-lifecycle-hooks)

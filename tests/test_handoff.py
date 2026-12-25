@@ -83,6 +83,107 @@ class Hooks(unittest.TestCase):
         self.assertIn("hookSpecificOutput", self.send("PostToolUse"))
         self.assertEqual({}, self.send("PostToolUse"))
 
+    def test_app_created_chat_can_handoff_again_without_inheriting_permission(self):
+        self.write_meta(thread_source="agent_created_thread", session_id=self.session)
+        self.count(h.TOKENS)
+        alert = self.send("PostToolUse")
+        self.assertIn("hookSpecificOutput", alert)
+        self.assertNotIn("create_thread", str(alert))
+        self.write_meta(thread_source="agent_created_thread", session_id=str(uuid4()),
+                        parent_thread_id=str(uuid4()))
+        self.assertEqual({}, self.send(prompt=h.ARM))
+
+    def test_child_lifting_total_to_threshold_and_log_recovery_keep_main_input(self):
+        self.count(2000)
+        row = dict(provider="pirten", host="free.pirten.com", ep="/v1/responses",
+                   session=self.session, status=200, **{"in": h.TOKENS})
+        self.log.write_text("\n".join([json.dumps(row)] * (h.REQUESTS - 1)), encoding="utf-8")
+        with self.transcript.open("a", encoding="utf-8") as f:
+            info = dict(last_token_usage=dict(input_tokens=2000))
+            f.write("\n" + json.dumps(dict(type="event_msg", payload=dict(type="token_count", info=info))))
+        self.assertEqual({}, self.send())
+        self.count(350, agent_id="child")
+        alert = self.send("PostToolUse")
+        self.assertIn("72", alert["systemMessage"])
+        self.assertEqual(2000, self.read_state()["tokens"])
+
+    def test_post_model_request_without_optional_request_fields_is_counted(self):
+        self.send("PostModelRequest", kind=None, request_id=None,
+                  token_usage={"input_tokens": 1234})
+        self.assertEqual({"n": 1, "tokens": 1234}, self.read_state())
+
+    def test_post_model_request_with_unknown_kind_is_still_counted(self):
+        self.send("PostModelRequest", kind="completion", request_id=None,
+                  token_usage={"input_tokens": 1234})
+        self.assertEqual({"n": 1, "tokens": 1234}, self.read_state())
+
+    def test_subagent_lifecycle_is_tracked_without_taking_over_prompt_hooks(self):
+        agent = "agent-1"
+        self.send("SubagentStart", agent_id=agent, agent_type="explorer")
+        self.assertEqual({"n": 0, "tokens": 0, "active_subagents": [agent],
+                          "subagents_started": 1}, self.read_state())
+        self.send("PostModelRequest", agent_id=agent, agent_type="explorer", kind=None,
+                  request_id=None, token_usage={"input_tokens": 2000})
+        self.assertEqual({"n": 1, "tokens": 0, "active_subagents": [agent],
+                          "subagents_started": 1, "subagent_n": 1}, self.read_state())
+        self.assertEqual({}, self.send("SubagentStop", agent_id=agent, agent_type="explorer"))
+        self.assertEqual({"n": 1, "tokens": 0, "active_subagents": [],
+                          "subagents_started": 1, "subagent_n": 1}, self.read_state())
+
+    def test_child_transcript_shares_count_but_not_context_or_authority(self):
+        self.send(prompt=h.ARM)
+        self.count(h.TOKENS)
+        child = str(uuid4())
+        path = self.transcript.with_name("child.jsonl")
+        meta = dict(self.meta, id=child, session_id=self.session, thread_source="subagent",
+                    source={"subagent": {"thread_spawn": {"parent_thread_id": self.session,
+                                                           "depth": 1}}})
+        path.write_text(json.dumps(dict(type="session_meta", payload=meta)), encoding="utf-8")
+        fields = dict(agent_id=child, agent_type="worker", transcript_path=str(path),
+                      turn_id=str(uuid4()))
+        for _ in range(2):
+            self.assertEqual({}, self.send("SubagentStart", **fields))
+            self.count(2500, "child-request", thread_id=child, **fields)
+        self.assertEqual({}, self.send("PostToolUse", **fields))
+        self.assertEqual({}, self.send("UserPromptSubmit", prompt=h.ARM, **fields))
+        self.assertEqual({}, self.send("Stop", last_assistant_message=h.TITLE, **fields))
+        state = self.read_state()
+        self.assertEqual((2, h.TOKENS, 1, 1), (state["n"], state["tokens"], state["subagent_n"],
+                                               state["subagents_started"]))
+        self.assertEqual([child], state["active_subagents"])
+        self.assertFalse((self.data / child).exists())
+        alert = self.send("PostToolUse")
+        self.assertIn("子代理", alert["systemMessage"])
+        self.assertNotIn("create_thread", str(alert))
+        self.assertNotIn("auto", self.read_state())
+        self.send("SubagentStop", agent_id=child, agent_type="worker", agent_transcript_path=str(path))
+        self.assertEqual([], self.read_state()["active_subagents"])
+
+    def test_child_cannot_raise_root_token_alarm_or_use_wrong_session(self):
+        self.count(1000)
+        child = str(uuid4())
+        self.count(200000, agent_id=child, thread_id=child)
+        self.assertEqual({}, self.send("PostToolUse"))
+        self.count(500, agent_id=child, thread_id=str(uuid4()))
+        self.count(500, agent_id=child, session_id=str(uuid4()))
+        self.assertEqual({"n": 2, "subagent_n": 1, "tokens": 1000}, self.read_state())
+
+    def test_child_without_a_verified_desktop_root_is_ignored(self):
+        child = str(uuid4())
+        self.write_meta(id=child, session_id=self.session, thread_source="subagent",
+                        source={"subagent": {"thread_spawn": {"parent_thread_id": self.session}}})
+        self.count(123, agent_id=child, thread_id=child)
+        self.assertFalse(self.data.exists())
+
+    def test_invalid_child_parent_is_ignored_even_when_root_exists(self):
+        self.count(1000)
+        child = str(uuid4())
+        self.write_meta(id=child, session_id=self.session, thread_source="subagent",
+                        source={"subagent": {"thread_spawn": {"parent_thread_id": str(uuid4()),
+                                                               "depth": 1}}})
+        self.count(123, agent_id=child, thread_id=child)
+        self.assertEqual({"n": 1, "tokens": 1000}, self.read_state())
+
     def test_counter_threshold_and_log(self):
         row = dict(provider="pirten-fix",host="free.pirten.com",ep="/v1/responses",
                    session=self.session,status=200,cache_read=50000,**{"in":5000})
@@ -91,7 +192,7 @@ class Hooks(unittest.TestCase):
             dict(provider="xingchi"), dict(session=str(uuid4())), dict(host="other.invalid"))])
         self.log.write_text("\n".join(lines + ["incomplete"]), encoding="utf-8")
         self.assertEqual({}, self.send())
-        self.assertEqual({"n":71, "tokens":55000}, self.read_state())
+        self.assertEqual({"n":71, "tokens":0}, self.read_state())
         self.assertEqual({}, self.send())
         self.count(9000)
         result = self.send("PostToolUse")

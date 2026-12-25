@@ -18,8 +18,13 @@ MANUAL = "立即生成 Pirten 交接"
 TITLE = "## Pirten 交接摘要"
 
 
-def identify(event, home):
-    if event.get("agent_id") or event.get("agent_type"):
+def identify(event, home, data):
+    name = event.get("hook_event_name")
+    agent = event.get("agent_id")
+    child = bool(agent or event.get("agent_type"))
+    if child and name not in ("PostModelRequest", "SubagentStart", "SubagentStop"):
+        return
+    if name in ("SubagentStart", "SubagentStop") and not agent:
         return
     model = event.get("model") or ""
     if not re.fullmatch(r"pirten(?:-fix)?/[a-zA-Z0-9_.+@-]+", model):
@@ -33,22 +38,40 @@ def identify(event, home):
         record = json.loads(source.readline())
     meta = record["payload"]
     tid = meta["id"]
-    if (record["type"] != "session_meta" or not ID.fullmatch(tid)
-            or meta.get("originator") != "Codex Desktop" or meta.get("source") != "vscode"
-            or meta.get("thread_source") not in (None, "user")
+    session = meta.get("session_id") or tid
+    if (record["type"] != "session_meta" or not ID.fullmatch(tid) or not ID.fullmatch(session)
+            or meta.get("originator") != "Codex Desktop"
             or meta.get("model_provider") != "magpie"
-            or event.get("thread_id") not in (None, tid)
-            or event.get("session_id") != (meta.get("session_id") or tid)
-            or (home / "tui-thread-reference-capabilities" / tid).exists()
+            or event.get("session_id") != session
+            or (home / "tui-thread-reference-capabilities" / session).exists()
             or not Path(event["cwd"]).is_absolute()
             or not Path(meta["cwd"]).samefile(event["cwd"])):
         return
-    return tid
+    source = meta.get("source")
+    if source == "vscode" and meta.get("thread_source") in (None, "user", "agent_created_thread"):
+        if tid == session and event.get("thread_id") in (None, tid, agent) and agent != tid:
+            return tid
+        return
+
+    # Start and model events can reference the child's rollout. Stop normally
+    # references its parent's rollout. Only join a previously seen desktop root.
+    if (not child or not isinstance(source, dict) or meta.get("thread_source") not in (None, "subagent")
+            or tid == session or not (data / session / "counts.db").is_file()):
+        return
+    spawn = source.get("subagent", {}).get("thread_spawn", {})
+    parent = spawn.get("parent_thread_id") or ""
+    if (not ID.fullmatch(parent) or parent == tid or meta.get("parent_thread_id", parent) != parent
+            or (spawn.get("depth", 1) == 1 and parent != session)):
+        return
+    if name != "SubagentStop" and (agent or event.get("thread_id")) != tid:
+        return
+    if event.get("thread_id") in (None, tid):
+        return session
 
 
 def previous_usage(path, tid):
     """Recover a lower bound for existing chats. Never add this to the hook count."""
-    count = latest = 0
+    count = 0
     key = tid.encode("ascii")
     try:
         with path.open("rb") as src:
@@ -65,16 +88,35 @@ def previous_usage(path, tid):
                             or tid not in (row.get("native_session"), row.get("session"))):
                         continue
                     count += 1
-                    if row.get("status") == 200:
-                        latest = sum(int(row.get(k) or 0) for k in ("in", "cache_read", "cache_write"))
                 except (ValueError, TypeError, AttributeError):
                     continue
     except OSError:
         pass
-    return count, latest
+    return count
 
 
-def guidance(count, tokens, link, auto, model, manual=False):
+def previous_root_input(transcript):
+    """Magpie merges parent and child usage. Only recover context from the root."""
+    with Path(transcript).open("rb") as src:
+        src.seek(max(0, src.seek(0, 2) - 1024 * 1024))
+        lines = src.read().splitlines()
+    for line in reversed(lines):
+        if b'"token_count"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+            event = record["payload"]
+            if record["type"] != "event_msg" or event["type"] != "token_count":
+                continue
+            value = event["info"]["last_token_usage"]["input_tokens"]
+            if isinstance(value, int) and value > 0:
+                return value
+        except (KeyError, TypeError, ValueError):
+            continue
+    return 0
+
+
+def guidance(count, tokens, link, auto, model, manual=False, child_note=""):
     how = (f"此次提醒允许尝试一次自动交接，仅本轮有效。先核实用户确实在本会话亲自发送过整条授权消息"
            f"「{ARM}」且没有撤销、没有待处理的新输入。仅当仍有未完成的已授权工作、用户没有要求停下、"
            f"可以确定当前本地项目、相同目录及模型 {model}，并且 App 提供创建对话工具时，"
@@ -87,7 +129,7 @@ def guidance(count, tokens, link, auto, model, manual=False):
            if auto else "仅提供手动入口，不得自行启动新会话。")
     action = ("用户主动要求交接。即使尚无进度，也按实际情况写明。" if manual else
               "若任务已全部完成，正常交付。否则在最近的安全停点收尾，不开启新任务。")
-    return (f"Pirten 交接提示。已观察约 {count} 次请求，最近输入约 {tokens} tokens。"
+    return (f"Pirten 交接提示。已观察约 {count} 次请求，主会话最近输入约 {tokens} tokens。{child_note}"
             + action + "遵守用户最新要求，摘要只包含进度，排除密钥、私密原文和无关日志。"
             + how + "\n手动方式请在最终答复中严格按以下格式结尾，每项写明内容。"
             "插件会在 Stop 时保存这部分，勿自行覆盖 HANDOFF.md。保留链接原文。\n"
@@ -120,12 +162,13 @@ def finish(message, note, link, tid, turn, cwd):
 
 
 def handle(ev, home, data, usage):
-    tid = identify(ev, home)
+    tid = identify(ev, home, data)
     if not tid:
         return {}
     name = ev["hook_event_name"]
     turn = ev["turn_id"]
     model = ev["model"]
+    subagent = bool(ev.get("agent_id") or ev.get("agent_type"))
     folder = data / tid
     folder.mkdir(parents=True, exist_ok=True)
     note = folder / (turn + ".md")
@@ -138,22 +181,41 @@ def handle(ev, home, data, usage):
         s = json.loads(row[0]) if row else {"n": 0, "tokens": 0}
         result = {}
         if name == "PostModelRequest":
-            if ev.get("kind") != "sampling" or not ev.get("request_id"):
-                return {}
-            added = db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)",
-                               (ev["request_id"], ev.get("attempt_number") or 1)).rowcount
+            # Count attempts, including compaction. Older or partial events
+            # without a request ID cannot be deduplicated.
+            request_id = ev.get("request_id")
+            if request_id:
+                added = db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)",
+                                   (request_id, ev.get("attempt_number") or 1)).rowcount
+            else:
+                added = 1
             if added:
                 s["n"] += 1
+                if subagent:
+                    s["subagent_n"] = s.get("subagent_n", 0) + 1
                 value = (ev.get("token_usage") or {}).get("input_tokens")
-                if isinstance(value, int) and value > 0:
-                    s["tokens"] = value  # Includes cached input. Never sum across requests.
+                if not subagent and isinstance(value, int) and value > 0:
+                    s["tokens"] = value  # Each thread has its own context window.
+        elif name == "SubagentStart" and subagent:
+            agent_id = ev["agent_id"]
+            active = set(s.get("active_subagents", []))
+            if agent_id not in active:
+                active.add(agent_id)
+                s["subagents_started"] = s.get("subagents_started", 0) + 1
+            s["active_subagents"] = sorted(active)
+        elif name == "SubagentStop" and subagent:
+            agent_id = ev["agent_id"]
+            active = set(s.get("active_subagents", []))
+            active.discard(agent_id)
+            s["active_subagents"] = sorted(active)
         elif name in ("UserPromptSubmit", "PostToolUse", "Stop"):
             line = ""
             if name == "UserPromptSubmit":
                 line = (ev.get("prompt") or "").strip()
-                n, last = previous_usage(usage, tid)
+                n = previous_usage(usage, tid)
                 if n > s["n"]:
-                    s["n"], s["tokens"] = n, last or s["tokens"]
+                    s["n"] = n
+                    s["tokens"] = previous_root_input(ev["transcript_path"]) or s["tokens"]
                 if line == DISARM or line == MANUAL or s.get("auto") != model:
                     s.pop("auto", None)
                 if line == DISARM:
@@ -173,9 +235,17 @@ def handle(ev, home, data, usage):
                                                f"仍需继续时可发送「{MANUAL}」。")
             elif (due or line == MANUAL) and s.get("asked") != turn and s.get("mute") != turn:
                 s["asked"] = turn
-                auto = s.pop("auto", None) == model and ev.get("permission_mode") != "plan"
-                result = context(name, guidance(s["n"], s["tokens"], link, auto, model, line == MANUAL))
-                result["systemMessage"] = f"已触发 Pirten 交接提醒，约 {s['n']} 次请求，最近输入 {s['tokens']} tokens。"
+                active = len(s.get("active_subagents", []))
+                auto = s.pop("auto", None) == model and ev.get("permission_mode") != "plan" and not active
+                child_count = s.get("subagent_n", 0)
+                child_note = f"已识别子代理请求 {child_count} 次。" if child_count else ""
+                if active:
+                    child_note += (f"有 {active} 个子代理尚未收到停止事件。先核实是否仍在写入，"
+                                   "交接时列出未完成工作，确认停止写入后再接手。")
+                result = context(name, guidance(s["n"], s["tokens"], link, auto, model,
+                                                line == MANUAL, child_note))
+                result["systemMessage"] = (f"已触发 Pirten 交接提醒，约 {s['n']} 次请求，"
+                                           f"主会话最近输入 {s['tokens']} tokens。{child_note}")
         db.execute("INSERT OR REPLACE INTO state VALUES (1,?)", (json.dumps(s),))
         db.commit()
         return result
