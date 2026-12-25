@@ -19,7 +19,7 @@ if (Test-Path -LiteralPath $target) {
 New-Item -ItemType Junction -Path $target -Target $skillSource | Out-Null
 ```
 
-独立 Skill 的创建和校验遵循 Codex 的 `skill-creator` 流程。校验命令是 `python -X utf8 -B ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py <skill-directory>`。
+独立 Skill 的创建和校验遵循 Codex 的 `skill-creator` 流程。`skill-creator` 位于 `~/.codex/skills/.system/skill-creator`，它是创建和校验工具，不是这个 Skill 的运行时安装目录。校验命令是 `python -X utf8 -B ~/.codex/skills/.system/skill-creator/scripts/quick_validate.py <skill-directory>`。
 
 ## 先做一次手动测试
 
