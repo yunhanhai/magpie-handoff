@@ -510,3 +510,65 @@ class Coordinated(unittest.TestCase):
                           "--revision", last["coordination"]["revision"], ok=(_ == 0))
         self.assertEqual(last, self.status())
         self.assertEqual(0, self.info()["dispatch_remaining"])
+
+    def test_brief_is_read_only_role_specific_and_omits_task_details(self):
+        self.start()
+        self.assertEqual("continue_analysis", self.env.mission("brief")["next_action"])
+        self.publish()
+        self.assertEqual("assign", self.env.mission("brief")["next_action"])
+        offer = self.assign()
+        path = Path(self.status()["file"])
+        before = path.read_bytes()
+        view = self.env.mission("brief")
+        self.assertEqual("wait_for_binding", view["next_action"])
+        self.assertEqual("codex://threads/" + self.lead, view["links"]["lead"])
+        for private in (offer["assignment"], self.ticket.read_text(), str(self.ticket), "核实输出",
+                        "已核实边界", "revision", "reservation=", "marker"):
+            self.assertNotIn(private, str(view))
+        self.assertEqual(before, path.read_bytes())
+        self.f.session = worker = str(uuid4())
+        self.assertEqual("read_only", self.env.mission("brief")["next_action"])
+        self.bind()
+        self.assertEqual("execute", self.env.mission("brief")["next_action"])
+        self.f.session = self.lead
+        self.assertEqual("wait_for_worker", self.env.mission("brief")["next_action"])
+        self.f.session = worker
+        self.submit("build", proof("逐项比对导出数据符合要求"))
+        self.assertEqual("read_only", self.env.mission("brief")["next_action"])
+        self.f.session = self.lead
+        view = self.env.mission("brief")
+        self.assertEqual("review", view["next_action"])
+        self.assertEqual("submitted", view["tasks"][1]["status"])
+        self.assertNotIn("逐项比对导出数据", str(view))
+        self.verdict()
+        self.assertEqual("verify", self.env.mission("brief")["next_action"])
+        self.submit("lead", proof("独立核对实际交付文件成功"))
+        view = self.env.mission("brief")
+        self.assertEqual("read_only", view["next_action"])
+        self.assertTrue(view["coverage"]["complete"])
+
+    def test_brief_detects_expiration_pause_and_pending_handoff_without_reclaim(self):
+        self.start()
+        self.publish()
+        self.assign()
+        path = Path(self.status()["file"])
+        state = mission._read(path)
+        state["tasks"][1]["reserved_at"] = "2001-01-01T00:00:00+00:00"
+        mission._write(path, state)
+        before = path.read_bytes()
+        self.assertEqual("inspect_delivery", self.env.mission("brief")["next_action"])
+        self.assertEqual(before, path.read_bytes())
+        self.run_task("requeue", "--task", "build", "--revision", self.info()["revision"],
+                      "--reason", "原会话已停止且未绑定")
+        self.worker()
+        self.checkpoint("build", "执行任务进入下一阶段")
+        marker = self.run_task("handoff", "--task", "build")["marker"]
+        view = self.env.mission("brief")
+        self.assertNotIn(marker, str(view))
+        self.assertEqual("read_only", view["next_action"])
+        self.f.session = self.lead
+        self.assertEqual("wait_for_takeover", self.env.mission("brief")["next_action"])
+        self.run_task("transition", "--status", "paused")
+        self.assertEqual("inspect_pause", self.env.mission("brief")["next_action"])
+        with mission._lock(path):
+            self.env.mission("brief", ok=False)

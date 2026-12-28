@@ -104,6 +104,8 @@ Hook 的继续提醒模式可用 `relay.py config --continue-mode off|user|norma
 
 ## 主任务编排
 
+快速定位时可先运行 `mission.py brief --project <目标项目> --id <编排ID>`，只读查看当前 role、phase、next_action、预算、来源缺口和本机会话链接。read_only 表示当前会话没有执行权。wait_for_binding、wait_for_worker 和 wait_for_takeover 只跟踪原目标，不重复创建。inspect_delivery 要核实原派发。摘要不包含任务原文、验收正文、凭据或写入用的 revision。任何修改前都要重新核对 status --verbose、原始授权及实际产物。
+
 用户明确要求主会话持续分析、规划后分配独立会话时，优先使用本节。已有编排先核对状态。普通任务和旧格式继续用下节。分析、执行、复核共享一个编排 ID 和预算。每次从 App 根调用同一版本的 `scripts/mission.py`，附 `--project <目标项目> --id <编排ID>`。所有写入带 `--session $env:CODEX_THREAD_ID`。先读 `status --verbose`，看 `coordination.phase`、`next_action`、`sessions`、`task_list`、`source_review` 和 `handoff_slots`。用 `read_thread` 核对原始要求和涉及的会话。不要从提示、任务内容或交接授权推断用户允许分配独立新对话。
 
 1. 首次使用 `analyze --objective <目标> --requirements-file <逐行脱敏需求文件> --max-sessions <总名额>`，可指定 rounds 和 max-attempts。已认领主任务 lead，至少留一个执行名额。按下节逐行 reconcile。分析阶段新增要求追加到 lead。记录已查事实、决策及依据、待解问题和下一步，使用 `checkpoint --task lead --evidence-file <文件> --next-step <下一步>`，每条进展需标明 scope。未完成分析时继续分析，禁止先执行或派发。

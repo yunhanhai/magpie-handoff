@@ -944,6 +944,20 @@ def draft(args):
     return result
 
 
+def brief(args):
+    """Read a single atomic state without status side effects, locks or reservation cleanup."""
+    path = _path(args.project, args.id)
+    if path.with_suffix(".json.lock").exists():
+        raise ValueError("任务更新中，稍后重新核对")
+    state = _read(path)
+    if ("coordination" not in state or not Path(state["coordination"]["root"]).samefile(Path.cwd())
+            or not Path(state["project"]).samefile(args.project)):
+        raise ValueError("需要在原 App 根目录核对主任务编排")
+    expired = any(_reservation_expired(t) for t in state["tasks"] if t["status"] == "reserved")
+    return coord.brief(state, os.environ.get("CODEX_THREAD_ID"), _next_task(state),
+                       _review(state), expired, _coverage(state))
+
+
 def status(args):
     path = _path(args.project, args.id)
     with _lock(path):
@@ -1730,6 +1744,9 @@ def main():
     prepare = sub.add_parser("draft")
     common(prepare); prepare.add_argument("--output", type=Path); prepare.set_defaults(handler=draft)
     show = sub.add_parser("status")
+    overview = sub.add_parser("brief", help="只读查看主任务、当前角色、下一步及会话链接")
+    common(overview)
+    overview.set_defaults(handler=brief)
     common(show); show.add_argument("--verbose", action="store_true"); show.set_defaults(handler=status)
     upcoming = sub.add_parser("next")
     common(upcoming); upcoming.add_argument("--link", action="store_true"); upcoming.set_defaults(handler=next_task)

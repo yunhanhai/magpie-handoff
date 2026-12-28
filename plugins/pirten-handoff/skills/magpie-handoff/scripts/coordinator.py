@@ -122,6 +122,45 @@ def check_plan(tasks, labels, scope):
         raise ValueError(f"计划缺少原始需求 {missing}")
 
 
+def brief(state, session, next_task, review, expired, coverage):
+    """Compact, non-authoritative view for the current thread. No prompt or ticket data."""
+    info = details(state, next_task, review)
+    lead, worker = info["lead"], info["worker"]
+    stage, task, handoff = info["phase"], info["task"], info["handoff_task"]
+    role = "lead" if session == lead else "worker" if worker and session == worker else (
+        "previous" if session in state["coordination"]["sessions"] else "observer")
+    action = "read_only"
+    active = stage not in ("paused", "stopped", "completed", "blocked")
+    if role == "lead":
+        if not active:
+            action = {"paused": "inspect_pause", "blocked": "inspect"}.get(stage, "read_only")
+        elif handoff:
+            action = "read_only" if handoff == "lead" else "wait_for_takeover"
+        elif stage != "execution":
+            action = info["next_action"]
+        elif worker:
+            action = "wait_for_worker"
+        elif info["next_action"] in ("lead_reconcile", "inspect"):
+            action = info["next_action"]
+        else:
+            action = "inspect_delivery" if expired else "wait_for_binding"
+    elif role == "worker" and active and stage == "execution" and not handoff:
+        action = "execute" if info["next_action"] == "wait" else info["next_action"]
+    seats = state["max_sessions"] - state["session_count"]
+    return dict(ok=True, id=state["id"], role=role, phase=stage, next_action=action,
+                task=task or info["next_task"], handoff_task=handoff, reservation_expired=expired,
+                budget=dict(remaining=seats, reserved=info["reserved_seats"],
+                            handoff_slots=max(0, seats-info["reserved_seats"]),
+                            dispatch_remaining=info["dispatch_remaining"]),
+                sources=dict(mode=review["mode"], pending=len(review["pending"]),
+                             removed=len(review.get("removed", [])), unmapped=review.get("unmapped", [])),
+                links={key: "codex://threads/" + value for key, value in
+                       (("lead", lead), ("worker", worker), ("origin", info["origin"])) if value},
+                threads=info["sessions"], tasks=[dict(id=t["id"], status=t["status"], attempts=t["attempts"])
+                                                for t in state["tasks"]],
+                coverage=coverage)
+
+
 def normalized(text):
     return re.sub(r"\s+", "", text).casefold()
 
