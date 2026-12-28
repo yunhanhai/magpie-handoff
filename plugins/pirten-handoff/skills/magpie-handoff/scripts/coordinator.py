@@ -53,13 +53,18 @@ def require_lead(state, session, *phases):
 
 def reserved_seats(state):
     # Before the plan is sealed keep at least one seat for execution.
-    return max(1 if "coordination" in state and len(state["tasks"]) == 1 else 0,
-               sum(t["status"] in ("pending", "reserved") for t in state["tasks"]))
+    pending = sum(t["status"] in ("pending", "reserved") for t in state["tasks"])
+    if "coordination" not in state:
+        return pending
+    return max(int(len(state["tasks"]) == 1), pending) + sum(
+        bool(t.get("pending_handoff")) for t in state["tasks"])
 
 
 def check_budget(state, extra=0):
     if state["session_count"] + reserved_seats(state) + extra > state["max_sessions"]:
         raise ValueError("max_sessions 不足以保留待执行任务名额")
+    if state["dispatch_count"] + sum(t["status"] == "pending" for t in state["tasks"]) > state["max_sessions"]:
+        raise ValueError("剩余派发次数无法覆盖待执行项，保留原记录等待复核")
 
 
 def enroll(state, task, session):
@@ -89,6 +94,7 @@ def details(state, next_task, review=None):
     elif review and (review.get("pending") or review.get("unmapped") or review.get("removed")):
         action = "reconcile" if stage in ("analysis", "dispatch", "execution", "review", "final") else None
     result = dict(phase=stage, lead=lead["owner_session"], origin=coord["origin"],
+                  reserved_seats=reserved_seats(state), dispatch_remaining=state["max_sessions"] - state["dispatch_count"],
                   next_action=action, handoff_task=transferring,
                   worker=current and current["owner_session"], task=current and current["id"],
                   next_task=next_task["id"] if action == "assign" and next_task else None)

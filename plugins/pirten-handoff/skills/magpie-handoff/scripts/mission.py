@@ -600,6 +600,8 @@ def reconcile(args):
             raise ValueError("新增需求缺少来源")
         if not any(row["requirements"] for row in state["source_map"].values()):
             raise ValueError("不能把全部原始输入标为背景")
+        if coordinated:
+            coord.check_budget(state)
         _event(state, "reconciled", session=args.session, added=len(labels)-previous, lines=len(pending),
                new_tasks=list(new_tasks))
         _write(path, state)
@@ -1293,7 +1295,8 @@ def transfer(args):
         owner = task["owner_session"]
         pending = task.get("pending_handoff")
         if "coordination" in state:
-            coord.check_budget(state, 1)
+            # A pending marker already holds the seat that resume will consume.
+            coord.check_budget(state, int(preparing and not pending))
             if not Path(state["coordination"]["root"]).samefile(Path.cwd()):
                 raise ValueError("须在原 App 根目录交接")
             if preparing:
@@ -1361,7 +1364,8 @@ def requeue(args):
             if task["status"] == "in_progress":
                 if not force:
                     raise ValueError("请先核对执行会话停止写入，人工复核后使用 --force")
-                if task["owner_session"] in state.get("sources", {}):
+                if (task["owner_session"] in state.get("sources", {})
+                        or (_home() / "thread_history_1.sqlite").exists()):
                     _require_ended(task["owner_session"])
             if task is lead:
                 coord.check_budget(state, 1)

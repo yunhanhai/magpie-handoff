@@ -455,3 +455,58 @@ class Coordinated(unittest.TestCase):
         self.f.session = worker
         self.submit("build", proof("本轮错误执行成果不得写入"), ok=False)
         self.assertEqual("stopped", self.info()["phase"])
+
+    def test_handoff_budget_cannot_be_taken_by_lead_recovery(self):
+        db = self.enroll_lead()
+        self.worker()
+        self.checkpoint("build", "核实剩余移交条件与执行范围")
+        path = Path(self.status()["file"])
+        state = mission._read(path)
+        state["max_sessions"] = 3
+        mission._write(path, state)
+        worker = self.f.session
+        marker = self.run_task("handoff", "--task", "build")["marker"]
+        status = self.status()
+        self.assertEqual(0, status["handoff_slots"])
+        self.assertEqual(1, status["coordination"]["reserved_seats"])
+        db.execute("UPDATE thread_turns SET status='interrupted' WHERE thread_id=?", (self.lead,))
+        db.commit()
+        self.f.session = str(uuid4())
+        self.run_task("recover-lead", "--previous-session", self.lead, "--reason", "旧主会话已结束",
+                      "--revision", self.info()["revision"], ok=False)
+        self.assertEqual(self.lead, self.info()["lead"])
+        note = self.f.data / worker / (str(uuid4()) + ".md")
+        body = "\n".join("- " + k + "　" + (marker if k == "下一步" else "已核实")
+                         for k in hooks.FIELDS + hooks.CONTEXT_FIELDS)
+        hooks.save(note, self.f.cwd, worker, note.stem, body, self.env.project.name)
+        checked = self.f.relay("check", "--file", str(note), "--claim")
+        self.run_task("resume", "--task", "build", "--file", str(note), "--sha256", checked["sha256"])
+        self.assertEqual(3, self.status()["session_count"])
+
+    def test_recovery_guard_even_when_no_worker_source_anchor_exists(self):
+        db = self.enroll_lead()
+        self.worker()
+        worker = self.f.session
+        self.f.session = self.lead
+        def reclaim(ok):
+            self.run_task("requeue", "--force", "--task", "build", "--reason", "核对原执行者已经停写",
+                          "--revision", self.info()["revision"], ok=ok)
+        reclaim(False)
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'inProgress',2)", (worker, str(uuid4())))
+        db.commit()
+        reclaim(False)
+        db.execute("UPDATE thread_turns SET status='completed' WHERE thread_id=?", (worker,))
+        db.commit()
+        reclaim(True)
+        self.assertEqual("dispatch", self.info()["phase"])
+
+    def test_dispatch_exhaustion_cannot_discard_last_result(self):
+        self.start(2)
+        self.publish()
+        for _ in range(2):
+            self.assign()
+            last = self.status()
+            self.run_task("requeue", "--task", "build", "--reason", "已核对未绑定目标",
+                          "--revision", last["coordination"]["revision"], ok=(_ == 0))
+        self.assertEqual(last, self.status())
+        self.assertEqual(0, self.info()["dispatch_remaining"])
