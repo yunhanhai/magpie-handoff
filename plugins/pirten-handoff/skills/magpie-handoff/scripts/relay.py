@@ -302,6 +302,7 @@ class Routes(NamedTuple):
     limited: bool
     last_status: object
     upstream_200: int
+    last_ok: object = None
 
 
 def pirten_route(usage, model):
@@ -321,7 +322,7 @@ def usage_stats(path, tid):
     """Read only this thread's route outcomes. Never store error text or request bodies."""
     total = success = upstream_200 = 0
     limited = False
-    last = None
+    last = last_ok = None
     key = tid.encode("ascii")
     try:
         with path.open("rb") as src:
@@ -342,12 +343,16 @@ def usage_stats(path, tid):
                 last = row.get("status")
                 if row.get("upstream_status") == 200:
                     upstream_200 += 1
-                if last == 200 and row.get("upstream_status", 200) == 200:
+                # HTTP headers alone do not prove a streamed response completed.
+                last_ok = (last == 200 and row.get("upstream_status", 200) == 200
+                           and not row.get("err") and row.get("stop") not in
+                           ("failed", "error", "cancelled", "canceled", "incomplete"))
+                if last_ok:
                     success += 1
                 limited = limited or limit_error(row.get("err"))
     except OSError:
         pass
-    return Routes(total, success, total - success, limited, last, upstream_200)
+    return Routes(total, success, total - success, limited, last, upstream_200, last_ok)
 
 
 def reconcile_routes(state, routes, event_turn=None):
@@ -466,6 +471,27 @@ def delegation(home, cwd, tid, transcript):
         return None
     old = json.loads(row[0])
     parent = attr["parent_turn_id"]
+    # Match a bound worker to its actual App creation event and lead.
+    if creation[match.end():].startswith("$magpie-handoff 执行独立任务 "):
+        ref = old.get("follow")
+        if (not ref or not ID.fullmatch(parent) or ref["turn"] != parent or ref["model"] != model
+                or old.get("disable_auto") or old.get("active_subagents") or old.get("hard_stop")
+                or old.get("auto_offered") or any(old.get(key) == parent for key in
+                    ("pause_turn", "mute", "failed_turn", "follow_conflict"))
+                or (old.get("user_turn") or old.get("delegated_turn") or old.get("recovered_turn")) != parent
+                or (old.get("user_model") or old.get("delegated_model") or old.get("recovered_model")) != model):
+            return None
+        body = re.fullmatch(r"(.*)</input>\s*</codex_delegation>\s*", creation[match.end():], re.S)
+        if not body:
+            return None
+        project = scope(Path(cwd).resolve(), ref["repo"])
+        controller = mission_controller()
+        path = controller._path(project, ref["id"], home)
+        if path.with_suffix(".json.lock").exists() or not controller.coord.verified_worker(
+                controller._read(path), cwd, project, source, tid, body[1]):
+            return None
+        return dict(delegated_turn=turn, delegated_model=model, delegated_from=source,
+                    handoff_depth=old.get("handoff_depth", 0) + 1, worker_mission=ref["id"])
     if (old.get("handoff_state") != "created" or old.get("target_thread") != tid
             or old.get("disable_auto") or old.get("active_subagents") or not ID.fullmatch(parent)
             or old.get("auto_offered") != parent
@@ -521,7 +547,8 @@ def delegated_status(home, folder, transcript, offer=False):
         if offer:
             if (not due or not seen or policy == "off" or state.get("asked") != turn
                     or state.get("handoff_state", "idle") != "idle" or routes.limited
-                    or routes.last_status not in (None, 200) or state.get("failed_turn") == turn
+                    or routes.last_status not in (None, 200) or routes.last_ok is False
+                    or state.get("failed_turn") == turn
                     or state.get("mute") == turn or any(state.get(k) for k in (
                         "user_turn", "auto", "approval_turn", "disable_auto", "active_subagents",
                         "auto_offered", "reserved_note", "target_thread", "hard_stop"))):
@@ -819,11 +846,16 @@ def recover(home, folder, args):
     return dict(result, handoff_state="offered")
 
 
-def mission_progress(home, folder, ref):
+def mission_controller():
     path = Path(__file__).resolve().with_name("mission.py")
     spec = importlib.util.spec_from_file_location("handoff_mission", path)
     controller = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(controller)
+    return controller
+
+
+def mission_progress(home, folder, ref):
+    controller = mission_controller()
     return controller.progress(home, Path.cwd(), folder.name, ref)
 
 

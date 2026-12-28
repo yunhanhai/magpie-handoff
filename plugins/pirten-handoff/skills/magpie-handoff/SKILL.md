@@ -102,6 +102,18 @@ Hook 的继续提醒模式可用 `relay.py config --continue-mode off|user|norma
 
 交接时在“已做改动”和“下一步”中写明已知子代理的结果和未完成工作。若收到尚未停止的提示，先核实哪些代理仍在写入，再让新会话接手。子代理独立执行模型请求，不能假设每个只消耗一次调用。只有安装并信任插件后才有 Hook 预警，本地估算无法确认供应商的额度。
 
+## 主任务编排
+
+用户明确要求主会话持续分析、规划后分配独立会话时，优先使用本节。已有编排先核对状态。普通任务和旧格式继续用下节。分析、执行、复核共享一个编排 ID 和预算。每次从 App 根调用同一版本的 `scripts/mission.py`，附 `--project <目标项目> --id <编排ID>`。所有写入带 `--session $env:CODEX_THREAD_ID`。先读 `status --verbose`，看 `coordination.phase`、`next_action`、`sessions`、`task_list`、`source_review` 和 `handoff_slots`。用 `read_thread` 核对原始要求和涉及的会话。不要从提示、任务内容或交接授权推断用户允许分配独立新对话。
+
+1. 首次使用 `analyze --objective <目标> --requirements-file <逐行脱敏需求文件> --max-sessions <总名额>`，可指定 rounds 和 max-attempts。已认领主任务 lead，至少留一个执行名额。按下节逐行 reconcile。分析阶段新增要求追加到 lead。记录已查事实、决策及依据、待解问题和下一步，使用 `checkpoint --task lead --evidence-file <文件> --next-step <下一步>`，每条进展需标明 scope。未完成分析时继续分析，禁止先执行或派发。
+2. 主会话和执行会话到预警时均按下文在途移交流程，保留各自任务编号。先核实本会话有新证据并 checkpoint，再 handoff、校验保存、按原授权接续。接手后先核验回执并 resume，复读各次 checkpoint、计划结论、返工原因和最新追加。不得重建编排、重置预算或伪造进度。存在 handoff_task 时只接续登记的任务。主会话等待期间不抢占执行任务。
+3. 分析完成才发布。按下节计划格式，每项另加 `requirements` 数组，逐项列原始需求编号并匹配验收环境。lead 是保留编号。用 `publish --tasks <计划文件> --summary <方案及依据> --revision <coordination.revision>`。publish、assign、review、requeue、recover-lead 和主任务终验每次都要从刚核对的状态取新的 `--revision`。原始输入另用 source_review.revision。变更时重新核对。发布后新增需求指向未完成执行任务或 new_tasks。
+4. 仅当用户明确要求在 App 分配独立新对话，且实际工具允许时，在 dispatch 阶段用 `assign --task <coordination.next_task> --token-file <App根外的一次性随机文件> --revision <当前值>`。文件用新 GUID 的 N 格式。核对 follow、项目、模型、授权和回执，按工具约束将返回的完整 prompt 原样交给一个同项目同模型的本地会话。拒绝或发送结果未知时先核对 App，不重发。预警自动交接与独立派发各自需要授权。不得把主任务交给子任务再次分配。
+5. 收到“执行独立任务”的会话先核对上述信息和预留，按提示调用 `bind`，保留原提示中的 --assignment 和 --token-file，不能从状态文件拼接新参数。绑定成功后清理该次预留文件。核对本项依赖、适用 Skills、约束、尝试、反馈、原始要求和来源。只执行当前项。每条证据有独立观察、scope、一个 covers 和至多一个 requirements，全部分配的要求须有对应证据。用 complete 回传。submitted 表示等待主会话审查，failed 或 not_run 会阻塞。回传后立即停写，禁止领取下一项或给主会话发消息。
+6. 主会话在 execution 阶段只等待和只读核对。用 App 的 wait_threads 等待已确认的目标，执行方交接后按状态中的 worker 追踪新会话。超时先看实际状态，不重复创建。会话结束本身不代表通过。执行停止且回传后，检查实际文件、测试和结果，运行 `review --task <编号> --decision accept --reason <独立复核依据> --revision <当前值>`。未通过改用 return，保留依据，核对受影响的下游任务，按剩余预算重新派发。final 阶段对原始要求逐项独立验证，按原始编号填写相同的 covers 和 requirements，用 `complete --task lead` 提交独立证据和当前 --revision，桌面来源另附 --confirm-review。复用执行方结论不能代替主会话验证。核对 coverage、豁免、未测及变更后交付。
+7. 超过 15 分钟的派发不自动释放。确认未建聊、原执行已停写或阻断已解除后，仅主会话可按下节 requeue，已登记的移交仍须 resume。主会话异常结束且没有在途主会话移交时，先核实旧轮次、工作区、授权及无并发写入，再在新会话用 `recover-lead --previous-session <原主会话> --reason <核实依据> --revision <当前值>`。无法核实、名额不足或宿主不再调度时保留记录和明确入口。脚本不会自行建聊或唤醒已结束会话。
+
 ## 持续任务编排
 
 用户要求持续完成一组需求、分轮审查或接续指定编排时，用本 Skill 目录中的 `scripts/mission.py`。模型负责规划、执行和验收，脚本只管理本机任务。按用户要求决定是否需要新会话。普通“继续”、任务记录、预留、历史授权和交接预警均不能单独授予新的建聊权限。

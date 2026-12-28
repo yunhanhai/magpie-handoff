@@ -92,7 +92,7 @@ def submission(home, transcript, tid, turn, model, cwd, hook):
     usage = Path.home() / ".config/magpie/usage.jsonl"
     routes = hook.usage_stats(usage, tid)
     require(not routes.limited and routes.total >= hook.thresholds(home, model)[0]
-            and routes.total > state["n"] and routes.last_status == 200,
+            and routes.total > state["n"] and routes.last_status == 200 and routes.last_ok is True,
             "缺少达到预警的实际路由记录，或已经中断")
     return event, legacy, usage
 

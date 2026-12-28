@@ -27,12 +27,17 @@ from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 
+_spec = importlib.util.spec_from_file_location("pirten_coordinator", Path(__file__).with_name("coordinator.py"))
+coord = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(coord)
+
+
 MISSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,63}")
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@-]{1,95}")
 ROUND_REFERENCE = re.compile(r"(?P<base>.+)@r(?P<round>[1-9][0-9]*)")
 SESSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 STATUSES = {"intake", "planned", "active", "paused", "completed", "stopped", "blocked"}
-TASK_STATUSES = {"pending", "reserved", "in_progress", "completed", "blocked", "skipped"}
+TASK_STATUSES = {"pending", "reserved", "in_progress", "completed", "blocked", "skipped", "waiting", "submitted"}
 RESERVATION_TTL_SECONDS = 15 * 60
 SCOPES = ("production", "isolated", "test", "review")
 OPEN_RESULT = re.compile(
@@ -167,8 +172,12 @@ def _read(path):
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         raise ValueError(f"任务不存在：{path}")
-    if not isinstance(data, dict) or data.get("schema") != 1:
+    if not isinstance(data, dict) or data.get("schema") != (2 if "coordination" in data else 1):
         raise ValueError("任务状态格式不受支持")
+    if "coordination" in data and (not data.get("tasks") or data["tasks"][0]["id"] != "lead"
+            or path.stem != data["id"] or not path.parent.name.endswith(
+                "-" + _digest(os.path.normcase(data["project"])))):
+        raise ValueError("主任务与编排路径不符")
     return _normalise_state(data)
 
 
@@ -210,15 +219,15 @@ def _event(state, kind, **fields):
     state["events"] = state["events"][-200:]
 
 
-def _load_tasks(path):
+def _load_tasks(path, coordinated=False):
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"任务计划无法读取：{error}")
-    return _validate_tasks(data)
+    return _validate_tasks(data, coordinated)
 
 
-def _validate_tasks(data):
+def _validate_tasks(data, coordinated=False):
     if not isinstance(data, list) or not data:
         raise ValueError("任务计划必须是非空数组")
     result = []
@@ -242,6 +251,7 @@ def _validate_tasks(data):
             raise ValueError(f"任务 {base} 的 skills 必须是字符串数组")
         result.append({
             "id": str(base),
+            **({"requirements": item.get("requirements")} if coordinated else {}),
             "title": title,
             "acceptance": [value.strip() for value in acceptance],
             "repeat": repeat,
@@ -279,10 +289,11 @@ def _expand(tasks):
                 dependencies.append(f"{item['id']}@r{round_no - 1}")
             result.append({
                 "id": task_id,
+                **({"requirements": list(item["requirements"])} if "requirements" in item else {}),
                 "base_id": item["id"],
                 "round": round_no,
                 "title": item["title"],
-                "acceptance": item["acceptance"],
+                "acceptance": list(item["acceptance"]),
                 "depends_on": dependencies,
                 "risk": item["risk"],
                 "skills": item["skills"],
@@ -368,6 +379,9 @@ def _reservation_expired(task):
 
 
 def _clear_expired_reservations(state):
+    if "coordination" in state:
+        # An unknown creation result is not permission to send a second time.
+        return 0
     changed = 0
     for task in state.get("tasks", []):
         if task.get("status") == "reserved" and _reservation_expired(task):
@@ -387,6 +401,8 @@ def _dispatch_blocker(state, exclude_reserved=None):
         return "blocked"
     if any(t.get("pending_handoff") for t in state["tasks"]):
         return "handoff_pending"
+    if "coordination" in state:
+        return "coordinated"
     if any(t["status"] == "in_progress" or
            (t["status"] == "reserved" and t["id"] != exclude_reserved)
            for t in state["tasks"]):
@@ -400,6 +416,7 @@ def _require_dispatch(state, exclude_reserved=None):
     blocker = _dispatch_blocker(state, exclude_reserved)
     if blocker:
         messages = {
+            "coordinated": "主任务请核对 coordination 阶段，用 publish、assign 或 review，不得直接认领",
             "unplanned": "尚未编排任务，请先执行 plan",
             "handoff_pending": "执行中任务正在移交，核对交接回执后使用 resume",
             "busy": "已有预留或执行中的任务，请先核对 status --verbose",
@@ -514,16 +531,22 @@ def reconcile(args):
         previous = len(_requirements(state))
         covered = set(range(1, previous+1)) - set(_coverage(state)["missing_requirements"])
         new_tasks = {}
+        coordinated = "coordination" in state
+        planning = coordinated and coord.phase(state) == "analysis"
         for addition in data.get("new_tasks", []):
             # A new step can only follow an existing step. Never rewrite existing dependencies.
             parent = _find(state, addition["after"])
+            if coordinated and (planning or parent["id"] == "lead"):
+                raise ValueError("分析阶段请追加到 lead，发布后仅可依赖执行任务")
             name = addition["id"]
             if (not TASK_ID.fullmatch(name) or any(t["id"] == name for t in state["tasks"])
-                    or parent["status"] not in ("completed", "in_progress", "pending")):
+                    or parent["status"] not in ("completed", "in_progress", "pending", "submitted")):
                 raise ValueError("新增任务编号或前置任务无效")
             criteria = [row["text"] for row in data.get("append", []) if row["task"] == name]
             new_task = _expand(_validate_tasks([dict(id=name, title=addition["title"], acceptance=criteria)]))[0]
             new_task["depends_on"] = [parent["id"]]
+            if coordinated:
+                new_task["requirements"] = []
             new_tasks[name] = new_task
             state["tasks"].insert(state["tasks"].index(parent)+1, new_task)
         if new_tasks and state["session_count"] + sum(t["status"] == "pending" for t in state["tasks"]) > state["max_sessions"]:
@@ -535,6 +558,11 @@ def reconcile(args):
                     or text in _requirements(state)):
                 raise ValueError("每条新增要求必须独立且指向未完成任务")
             state["requirements"] = _require_text(state["requirements"]+"\n"+text, "requirements")
+            if coordinated and not planning:
+                if target["id"] == "lead":
+                    raise ValueError("计划发布后新增要求须指定未完成的执行任务或 new_tasks")
+                target["requirements"].append(len(_requirements(state)))
+                state["tasks"][0]["acceptance"].append(text)
             if target["id"] not in new_tasks:
                 target["acceptance"].append(text)
         labels = _requirements(state)
@@ -820,6 +848,17 @@ def init(args):
         "updated_at": _now(),
     }
     _event(state, "created", objective=state["objective"])
+    if getattr(args, "action", None) == "analyze":
+        root = Path.cwd().resolve()
+        if not project.is_relative_to(root) or path.is_relative_to(root):
+            raise ValueError("请在 App 根目录启动，任务状态须位于其外")
+        state.update(schema=2, coordination=dict(origin=args.session, root=str(root), sessions={}))
+        state["tasks"] = _expand(_validate_tasks([dict(
+            id="lead", title="主会话分析、审查与最终复验", acceptance=_requirements(state))]))
+        lead = state["tasks"][0]
+        coord.enroll(state, lead, args.session)
+        _take(state, lead, args.session)
+        coord.check_budget(state)
     if getattr(args, "action", None) == "begin":
         # One lock and one durable write: a duplicate start cannot take a second slot.
         tasks = _load_tasks(args.tasks) if args.tasks else _ordinary_plan(state)
@@ -862,6 +901,8 @@ def plan(args):
     tasks = _load_tasks(args.tasks)
     with _lock(path):
         state = _read(path)
+        if "coordination" in state:
+            raise ValueError("主任务须由当前主会话使用 publish 发布计划")
         if state["status"] not in ("intake", "planned", "paused"):
             raise ValueError("只有 intake、planned 或 paused 任务可以重新编排")
         if any(item["status"] in ("in_progress", "reserved") for item in state["tasks"]):
@@ -883,6 +924,9 @@ def draft(args):
     path = _path(args.project, args.id)
     state = _read(path)
     result = {"ok": True, "mission": state["id"], "prompt": _planner_prompt(state), "file": str(path)}
+    if "coordination" in state:
+        result["prompt"] += ("每项必须有 requirements 数组，按原始要求从 1 起编号，覆盖全部要求。"
+                             "lead 为保留 ID，主会话负责独立终验，不占额外执行名额。")
     if getattr(args, "output", None):
         output = Path(args.output).resolve()
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -913,8 +957,18 @@ def status(args):
             "skills": state.get("skills", []), "stop_conditions": state.get("stop_conditions", [])}
     result["coverage"] = _coverage(state)
     result["handoff_slots"] = max(0, state["max_sessions"] - state["session_count"] - pending)
+    if "coordination" in state:
+        result["handoff_slots"] = max(0, state["max_sessions"] - state["session_count"] - coord.reserved_seats(state))
+        if not getattr(args, "verbose", False):
+            result["coordination"] = coord.details(state, _next_task(state))
     if getattr(args, "verbose", False):
         result["source_review"] = _review(state)
+        if "coordination" in state:
+            info = coord.details(state, _next_task(state), result["source_review"])
+            info["expired"] = any(_reservation_expired(t) for t in state["tasks"] if t["status"] == "reserved")
+            if info["expired"] and info["phase"] == "execution":
+                info["next_action"] = "inspect"
+            result["coordination"] = info
         result["source_map"] = state.get("source_map", {})
         result["requirement_list"] = _requirements(state)
         result.update(project=state["project"], objective=state["objective"],
@@ -923,6 +977,126 @@ def status(args):
         result["task_list"] = [_public_task(item) for item in state["tasks"]]
         result["events"] = state.get("events", [])[-20:]
     return result
+
+
+def _coordinated(args, path):
+    state = _read(path)
+    if ("coordination" not in state or not Path(state["coordination"]["root"]).samefile(Path.cwd())
+            or not Path(state["project"]).samefile(args.project)):
+        raise ValueError("主任务、项目或 App 根目录不匹配")
+    review = _review(state)
+    coord.check_revision(state, review, args.revision)
+    return state, review
+
+
+def publish(args):
+    """Seal the whole dependency graph in the same transaction that ends analysis."""
+    tasks = _load_tasks(args.tasks, coordinated=True)
+    summary = _require_text(args.summary, "分析结论", 4000)
+    path = _path(args.project, args.id)
+    with _lock(path):
+        state, review = _coordinated(args, path)
+        lead = coord.require_lead(state, args.session, "analysis")
+        coord.check_sources(review)
+        coord.check_plan(tasks, _requirements(state), _scope)
+        if (any(t["repeat"] > state["max_rounds"] for t in tasks)
+                or sum(t["repeat"] for t in tasks) + state["session_count"] > state["max_sessions"]):
+            raise ValueError("计划超出 rounds 或 max_sessions 预算")
+        workers = _expand(tasks)
+        if any(not TASK_ID.fullmatch(t["id"]) for t in workers):
+            raise ValueError("展开后的任务 ID 过长")
+        lead["acceptance"] = _requirements(state)
+        state["tasks"].extend(workers)
+        state["coordination"]["plan_summary"] = summary
+        _event(state, "published", session=args.session, task_count=len(workers))
+        _write(path, state)
+    return dict(ok=True, phase="dispatch", next_task=_next_task(state)["id"])
+
+
+def assign(args):
+    """Reserve exactly one worker. The caller still needs explicit App creation authority."""
+    path = _path(args.project, args.id)
+    token, token_file = _binding_token(args)
+    if token_file.is_relative_to(Path.cwd().resolve()):
+        raise ValueError("预留文件须在 App 根目录外")
+    with _lock(path):
+        state, review = _coordinated(args, path)
+        coord.require_lead(state, args.session, "dispatch")
+        coord.check_sources(review)
+        coord.check_budget(state)
+        task = _next_task(state)
+        if not task or task["id"] != args.task:
+            raise ValueError("请按依赖和 coordination.next_task 派发")
+        common = f"--project {_ps_quote(state['project'])} --id {state['id']}"
+        assignment = uuid4().hex
+        prompt = (f"$magpie-handoff 执行独立任务 {state['id']}/{task['id']}。主会话 {args.session}。"
+                  f"先核对项目规则、授权和 {_skill_dir() / 'SKILL.md'}，在 App 根核对 "
+                  f"mission.py status {common} --verbose。按主任务编排流程绑定 "
+                  f"bind {common} --task {task['id']} --session $env:CODEX_THREAD_ID "
+                  f"--assignment {assignment} --token-file {_ps_quote(token_file)}。只处理本项，完成后交回主会话审查。")
+        coord.park(state, task, args.session, token, prompt, _relay().snapshot(args.project), _now(), assignment)
+        _event(state, "assigned", task=args.task, session=args.session, assignment=assignment)
+        _write(path, state)
+    return dict(ok=True, task=args.task, assignment=assignment, prompt=prompt, ttl_seconds=RESERVATION_TTL_SECONDS)
+
+
+def review_work(args):
+    """Accept a submitted result, or invalidate the reviewed work and its dependants."""
+    path = _path(args.project, args.id)
+    reason = _require_text(args.reason, "复核依据", 2000)
+    with _lock(path):
+        state, review = _coordinated(args, path)
+        coord.require_lead(state, args.session, "review", "dispatch", "final")
+        coord.check_sources(review)
+        task = _find(state, args.task)
+        if task["id"] == "lead" or (task["status"] != "submitted" and not (
+                args.decision == "return" and task["status"] == "completed")):
+            raise ValueError("只能验收已回传的结果，或退回已审查的执行任务")
+        if len(coord.normalized(reason)) < 6:
+            raise ValueError("请记录可核实的独立复核依据")
+        if args.decision == "accept":
+            if task["submitted_git"] != _relay().snapshot(args.project):
+                raise ValueError("回传后 Git 状态已变化，请复核变更并退回重验")
+            if OPEN_RESULT.search(reason) or coord.normalized(reason) in {
+                    coord.normalized(s) for s in [task["result"]["summary"],
+                                                  *(p["value"] for p in task["result"]["evidence"])]}:
+                raise ValueError("请记录主会话独立复核的具体结果")
+            task.update(status="completed", review=dict(session=args.session, reason=reason, at=_now()))
+            affected = [task["id"]]
+        else:
+            affected = coord.return_work(state, task, reason)
+        _event(state, args.decision, session=args.session, task=args.task, affected=affected)
+        _write(path, state)
+    return dict(ok=True, phase=coord.phase(state), affected=affected)
+
+
+def _require_ended(session):
+    with closing(sqlite3.connect((_home()/"thread_history_1.sqlite").as_uri()+"?mode=ro",
+                                 uri=True, timeout=1)) as db:
+        last = db.execute("SELECT status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal "
+                          "DESC LIMIT 1", (session,)).fetchone()
+    if not last or last[0] not in ("interrupted", "completed", "failed"):
+        raise ValueError("无法核实原会话已结束")
+
+
+def recover_lead(args):
+    """Recover an ended Desktop lead only, after an explicit, revision-bound review."""
+    path = _path(args.project, args.id)
+    reason = _require_text(args.reason, "停写核对依据", 2000)
+    with _lock(path):
+        state, _ = _coordinated(args, path)
+        lead = coord.require_lead(state, args.previous_session, "analysis", "dispatch", "review", "final",
+                                  "execution", "blocked", "paused")
+        old = lead["owner_session"]
+        _require_ended(old)
+        coord.check_budget(state, 1)
+        coord.enroll(state, lead, args.session)
+        _track_source(state, args.session)
+        lead["owner_session"] = args.session
+        state["session_count"] += 1
+        _event(state, "lead_recovered", session=args.session, source=old, reason=reason)
+        _write(path, state)
+    return dict(ok=True, phase=coord.phase(state), session_count=state["session_count"])
 
 
 def next_task(args):
@@ -978,9 +1152,17 @@ def bind(args):
         if expired:
             _write(path, state)
         task = _find(state, args.task)
-        if task.get("status") != "reserved" or task.get("reservation") != token:
-            raise ValueError("预留不存在、已过期或不属于当前任务")
-        _require_dispatch(state, exclude_reserved=task["id"])
+        if "coordination" in state:
+            if not Path(state["coordination"]["root"]).samefile(Path.cwd()):
+                raise ValueError("须在原 App 根目录绑定")
+            coord.check_sources(_review(state))
+            coord.check_budget(state)
+            coord.verify_binding(state, task, args, token, _relay().snapshot(args.project),
+                                 _reservation_expired(task))
+        else:
+            if task.get("status") != "reserved" or task.get("reservation") != token:
+                raise ValueError("预留不存在、已过期或不属于当前任务")
+            _require_dispatch(state, exclude_reserved=task["id"])
         task.update(status="in_progress", owner_session=args.session, started_at=_now(),
                     reservation=None, reserved_at=None)
         task["attempts"] += 1
@@ -1103,6 +1285,15 @@ def transfer(args):
             raise ValueError("存在其他活动或阻塞任务，请先核对状态")
         owner = task["owner_session"]
         pending = task.get("pending_handoff")
+        if "coordination" in state:
+            coord.check_budget(state, 1)
+            if not Path(state["coordination"]["root"]).samefile(Path.cwd()):
+                raise ValueError("须在原 App 根目录交接")
+            if preparing:
+                coord.check_sources(_review(state))
+                if not any(entry["session"] == owner and entry["attempt"] == task["attempts"]
+                           for entry in task.get("checkpoints", [])):
+                    raise ValueError("本会话尚未登记新进展，交接前请先 checkpoint")
         if preparing and owner != args.session:
             raise ValueError("只有执行中的任务所属会话可以登记移交")
         required = sum(item["status"] == "pending" for item in state["tasks"])
@@ -1130,6 +1321,8 @@ def transfer(args):
         if not pending or owner == args.session:
             raise ValueError("没有可供本会话接续的移交登记")
         receipt = _check_receipt(args, pending, owner)
+        if "coordination" in state:
+            coord.enroll(state, task, args.session)
         if owner in state.get("sources", {}):
             state["sources"][owner]["closed"] = sorted({v["key"].split("/")[1] for v in _source_lines(state)
                                                       if v["key"].startswith(owner + "/")})
@@ -1152,6 +1345,30 @@ def requeue(args):
         if state["status"] in ("stopped", "completed"):
             raise ValueError(f"任务当前状态为 {state['status']}，不能 requeue")
         task = _find(state, args.task)
+        if "coordination" in state:
+            coord.check_revision(state, _review(state), getattr(args, "revision", None))
+            lead = coord.require_lead(state, args.session, "execution", "blocked")
+            if (task is lead and task["status"] != "blocked") or task.get("pending_handoff") or task["status"] not in (
+                    "reserved", "in_progress", "blocked"):
+                raise ValueError("不能重排已登记移交或已回传的任务")
+            if task["status"] == "in_progress":
+                if not force:
+                    raise ValueError("请先核对执行会话停止写入，人工复核后使用 --force")
+                if task["owner_session"] in state.get("sources", {}):
+                    _require_ended(task["owner_session"])
+            if task is lead:
+                coord.check_budget(state, 1)
+                coord.reset_attempt(state, task, reason)
+                _take(state, lead, args.session)
+            else:
+                coord.reset_attempt(state, task, reason)
+                coord.check_budget(state)
+            state["status"] = "active"
+            lead["status"] = "in_progress"
+            state["failure_count"] += 1
+            _event(state, "requeued", task=args.task, session=args.session, reason=reason)
+            _write(path, state)
+            return dict(ok=True, status=state["status"], task=_public_task(task))
         if task["status"] == "in_progress" and task.get("owner_session") != getattr(args, "session", None) and not force:
             raise ValueError("只有任务所属会话可以 requeue，或显式使用 --force")
         if task["status"] not in ("in_progress", "blocked", "reserved"):
@@ -1196,6 +1413,9 @@ def checkpoint(args):
                 or task.get("owner_session") != args.session or task.get("pending_handoff")):
             raise ValueError("只有未移交的活动任务持有者可以登记进展")
         passed = all(item["status"] == "passed" for item in evidence)
+        if "coordination" in state and passed and any(
+                not e.get("scope") or len(coord.normalized(e["value"])) < 6 for e in evidence):
+            raise ValueError("请提供具体的阶段证据和 scope")
         if passed:
             _coverage(state, task, evidence)
         entries = task.setdefault("checkpoints", [])
@@ -1210,6 +1430,8 @@ def checkpoint(args):
         else:
             task["result"] = {"summary": "阶段验收未通过", "evidence": evidence}
             task["status"] = state["status"] = "blocked"
+            if "coordination" in state and task["id"] != "lead":
+                state["tasks"][0]["status"] = "in_progress"
         _event(state, "checkpoint" if passed else "blocked", task=args.task, session=args.session)
         _write(path, state)
     return dict(ok=True, mission_status=state["status"], progress=state.get("progress_seq", 0))
@@ -1231,11 +1453,19 @@ def progress(home, root, session, ref):
         if state["status"] not in ("planned", "active"):
             return {"reason": state["status"]}
         tasks = state["tasks"]
+        if "coordination" in state:
+            if not Path(state["coordination"]["root"]).samefile(root):
+                return {"reason": "wrong_project"}
+            if tasks[0]["owner_session"] == session and tasks[0]["status"] == "waiting":
+                return {"reason": "waiting_for_worker"}
+            if session in state["coordination"]["sessions"] and not any(
+                    t["status"] == "in_progress" and t["owner_session"] == session for t in tasks):
+                return {"reason": "returned"}
         if any(t["status"] in ("reserved", "blocked") for t in tasks):
             return {"reason": "busy"}
         active = [t for t in tasks if t["status"] == "in_progress"]
         left = state["max_sessions"] - state["session_count"]
-        pending = sum(t["status"] == "pending" for t in tasks)
+        pending = coord.reserved_seats(state)
         if active:
             task = active[0]
             if len(active) != 1 or task["owner_session"] != session or state["status"] != "active":
@@ -1258,7 +1488,11 @@ def progress(home, root, session, ref):
         seq = state.get("progress_seq", 0)
         if type(seq) is not int or seq < 0:
             return {"reason": "invalid_mission"}
-        return dict(reason=None, task=task["id"], action=action, remaining=left,
+        detail = {}
+        if "coordination" in state:
+            detail = dict(phase=coord.phase(state), fresh=any(
+                e["session"] == session and e["attempt"] == task["attempts"] for e in task.get("checkpoints", [])))
+        return dict(reason=None, task=task["id"], action=action, remaining=left, **detail,
                     handoff_slots=max(0, left-pending),
                     outstanding=sum(t["status"] in ("pending", "in_progress") for t in tasks),
                     seq=seq, coverage=_coverage(state))
@@ -1312,7 +1546,9 @@ def _follow(args, result):
     project = Path(args.project).resolve(strict=True)
     relay = _relay()
     mode, stop = relay.continuation_settings(home)
-    if stop != "bounded" or mode not in ("normal", "both"):
+    coordinated = "coordination" in _read(_path(project, args.id))
+    if (stop != "bounded" or mode not in ("normal", "both")) and not (
+            coordinated and relay.auto_scope(home, root) != "off"):
         return "off"
     if not project.is_relative_to(root):
         return "wrong_project"
@@ -1366,14 +1602,28 @@ def complete(args):
         if state["status"] in ("paused", "stopped", "blocked", "completed"):
             raise ValueError(f"任务当前状态为 {state['status']}，不能提交完成结果")
         _track_source(state, args.session)
-        if all(item["status"] in ("passed", "waived") for item in evidence):
+        coordinated = "coordination" in state
+        worker = coordinated and task["id"] != "lead"
+        passed = all(item["status"] in ("passed", "waived") for item in evidence)
+        if passed:
+            if coordinated:
+                coord.check_sources(_review(state))
+                coord.check_proofs(state, task, evidence)
+                if not worker:
+                    coord.check_revision(state, _review(state), getattr(args, "revision", None))
             _verify_finish(state, task, summary, evidence, getattr(args, "confirm_review", None))
         task["result"] = {"summary": summary, "evidence": evidence}
         task["completed_at"] = _now()
-        if any(item["status"] not in ("passed", "waived") for item in evidence):
+        if worker:
+            state["tasks"][0]["status"] = "in_progress"
+        if not passed:
             task["status"] = "blocked"
             state["status"] = "blocked"
             _event(state, "blocked", task=args.task, session=args.session)
+        elif worker:
+            task["status"] = "submitted"
+            task["submitted_git"] = _relay().snapshot(args.project)
+            _event(state, "submitted", task=args.task, session=args.session)
         else:
             task["status"] = "completed"
             state["progress_seq"] = state.get("progress_seq", 0) + 1
@@ -1391,6 +1641,9 @@ def transition(args):
     path = _path(args.project, args.id)
     with _lock(path):
         state = _read(path)
+        if "coordination" in state:
+            coord.require_lead(state, getattr(args, "session", None), "analysis", "dispatch",
+                               "execution", "review", "final", "paused")
         if args.status not in ("paused", "stopped", "active"):
             raise ValueError("只允许暂停、停止或恢复任务")
         if state["status"] in ("blocked", "stopped", "completed") and args.status != state["status"]:
@@ -1431,10 +1684,32 @@ def main():
     begin = sub.add_parser("begin", parents=[create], help="一次性创建、规划并认领首项")
     begin.add_argument("--session", required=True)
     begin.add_argument("--tasks", type=Path)
+    analyze = sub.add_parser("analyze", parents=[create], help="创建可跨会话分析的主任务")
+    analyze.add_argument("--session", required=True)
     create.add_argument("-h", "--help", action="help")
     arrange = sub.add_parser("plan")
     common(arrange); arrange.add_argument("--tasks", required=True, type=Path)
     arrange.add_argument("--replace", action="store_true"); arrange.set_defaults(handler=plan)
+    def coordinated(name, handler, help_text):
+        command = sub.add_parser(name, help=help_text)
+        common(command)
+        command.add_argument("--session", required=True)
+        command.add_argument("--revision", required=True, help="status --verbose 的 coordination.revision")
+        command.set_defaults(handler=handler)
+        return command
+    seal = coordinated("publish", publish, "主会话核对来源、需求与预算，发布执行计划")
+    seal.add_argument("--tasks", type=Path, required=True)
+    seal.add_argument("--summary", required=True)
+    assign_task = coordinated("assign", assign, "独占预留下一个执行任务")
+    assign_task.add_argument("--task", required=True)
+    assign_task.add_argument("--token-file", type=Path, required=True)
+    verdict = coordinated("review", review_work, "复核执行结果，验收或退回")
+    verdict.add_argument("--task", required=True)
+    verdict.add_argument("--decision", choices=("accept", "return"), required=True)
+    verdict.add_argument("--reason", required=True)
+    recovery = coordinated("recover-lead", recover_lead, "核实旧主会话结束后接管")
+    recovery.add_argument("--previous-session", required=True)
+    recovery.add_argument("--reason", required=True)
     prepare = sub.add_parser("draft")
     common(prepare); prepare.add_argument("--output", type=Path); prepare.set_defaults(handler=draft)
     show = sub.add_parser("status")
@@ -1445,6 +1720,7 @@ def main():
     common(offer); token_source(offer); offer.add_argument("--link", action="store_true")
     offer.set_defaults(handler=reserve)
     attach = sub.add_parser("bind")
+    attach.add_argument("--assignment", help="主任务派发提示中的一次性派发编号")
     common(attach); attach.add_argument("--task", required=True); token_source(attach)
     attach.add_argument("--session", required=True); attach.set_defaults(handler=bind)
     take = sub.add_parser("claim")
@@ -1473,6 +1749,7 @@ def main():
         command.set_defaults(handler=transfer)
     finish = sub.add_parser("complete")
     finish.add_argument("--confirm-review")
+    finish.add_argument("--revision")
     common(finish); finish.add_argument("--task", required=True); finish.add_argument("--session", required=True)
     finish.add_argument("--summary"); finish.add_argument("--summary-file", type=Path)
     finish.add_argument("--evidence"); finish.add_argument("--evidence-file", type=Path); finish.set_defaults(handler=complete)
@@ -1486,16 +1763,19 @@ def main():
     proof.add_argument("--evidence-file", type=Path)
     point.set_defaults(handler=checkpoint)
     move = sub.add_parser("transition")
+    move.add_argument("--session")
     common(move); move.add_argument("--status", choices=("paused", "stopped", "active"), required=True)
     move.add_argument("--reason", default=""); move.set_defaults(handler=transition)
     retry = sub.add_parser("requeue")
+    retry.add_argument("--revision")
     common(retry); retry.add_argument("--task", required=True); retry.add_argument("--reason", required=True)
     retry.add_argument("--session"); retry.add_argument("--force", action="store_true"); retry.set_defaults(handler=requeue)
     args = parser.parse_args()
     try:
-        linked = args.action in ("begin", "bind", "claim", "resume", "complete", "checkpoint")
+        linked = args.action in ("begin", "analyze", "bind", "claim", "resume", "complete", "checkpoint",
+                                 "publish", "assign", "review", "recover-lead")
         if linked or args.action in ("handoff", "relink", "reconcile") or (
-                args.action == "requeue" and args.session):
+                args.action in ("requeue", "transition") and args.session):
             current = os.environ.get("CODEX_THREAD_ID", "")
             if not SESSION_ID.fullmatch(current) or args.session != current:
                 raise ValueError("写入任务状态需要使用当前 Codex 会话 ID")

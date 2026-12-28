@@ -944,6 +944,26 @@ class Hooks(unittest.TestCase):
         self.send("SubagentStart", agent_id=str(uuid4()))
         self.assertNotIn("create_thread", str(self.send(prompt="执行")))
 
+    def test_http_success_headers_do_not_prove_clean_route(self):
+        row = dict(provider="pirten", host="free.pirten.com", ep="/v1/responses",
+                   native_session=self.session, status=200, upstream_status=200)
+        rows = [row, dict(row, err="unexpected EOF", usage_unknown=True), dict(row, stop="incomplete")]
+        self.log.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+        routes = h.usage_stats(self.log, self.session)
+        self.assertEqual((3, 1, 2, 3), (routes.total, routes.successful, routes.errors, routes.upstream_200))
+        self.assertEqual(200, routes.last_status)
+        self.assertIs(routes.last_ok, False)
+        self.assertFalse(routes.limited)
+        self.assertNotIn("EOF", repr(routes))
+
+    def test_unknown_usage_alone_is_not_a_failed_route(self):
+        row = dict(provider="pirten", host="free.pirten.com", ep="/v1/responses",
+                   session=self.session, status=200, stop="completed", usage_unknown=True)
+        self.log.write_text(json.dumps(row), encoding="utf-8")
+        routes = h.usage_stats(self.log, self.session)
+        self.assertEqual(1, routes.successful)
+        self.assertIs(routes.last_ok, True)
+
     def test_route_success_and_upstream_200_are_separate(self):
         row = dict(provider="pirten", host="free.pirten.com", ep="/v1/responses",
                    native_session=self.session, status=200, upstream_status=200)

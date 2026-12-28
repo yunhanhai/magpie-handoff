@@ -22,7 +22,7 @@ _spec.loader.exec_module(checks)
 FILES = (".codex-plugin/plugin.json", "hooks/hooks.json", "hooks/handoff.py", "hooks/runtime.py",
          "skills/magpie-handoff/SKILL.md", "skills/magpie-handoff/agents/openai.yaml",
          "skills/magpie-handoff/scripts/mission.py", "skills/magpie-handoff/scripts/relay.py",
-         "skills/magpie-handoff/scripts/diagnostics.py")
+         "skills/magpie-handoff/scripts/diagnostics.py", "skills/magpie-handoff/scripts/coordinator.py")
 
 
 def hashes(root):

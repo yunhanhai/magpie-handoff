@@ -145,7 +145,8 @@ def ordinary(state, line, turn, tid):
     state["intake"] = dict(id=mid, turn=turn, source=tid, sha256=fingerprint,
                            stages=["work", "verify"], tools=0)
     return (f"已记录本轮原始需求来源和指纹。先核对用户范围和停止条件。多阶段任务按 $magpie-handoff "
-            f"优先接续已关联编排；没有编排则在 App 根从 Skill 的 scripts 运行 mission.py begin "
+            "优先接续已关联编排。用户要求主会话先分析、再分配独立会话时，按主任务编排用 analyze。"
+            "其他多阶段任务没有编排时，在 App 根从 Skill 的 scripts 运行 mission.py begin "
             f"--project <目标目录> --id {mid} --session $env:CODEX_THREAD_ID --objective <验收目标> "
             "--requirements-file <项目外UTF-8文件>，每项独立需求单独一行，正式实测前加 [production]。"
             "链接接续先 read_thread。有中断时核实 --include-interrupted。按需用 --tasks 指定依赖。"

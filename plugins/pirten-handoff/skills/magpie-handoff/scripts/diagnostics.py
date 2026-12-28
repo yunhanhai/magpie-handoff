@@ -96,6 +96,8 @@ def mission_info(home, cwd, session, ref):
     if not project.is_relative_to(cwd):
         return dict(reason="wrong_project")
     state = controller._read(controller._path(project, ref["id"], home))
+    if "coordination" in state:
+        info["coordination"] = controller.coord.details(state, controller._next_task(state))
     info.update(status=state["status"], remaining=state["max_sessions"] - state["session_count"],
                 unfinished=[dict(id=t["id"], status=t["status"]) for t in state["tasks"]
                             if t["status"] not in ("skipped", "completed")])
@@ -124,6 +126,8 @@ def blockers(result, state, turn, task):
             reasons.append(task["reason"])
         elif task["handoff_slots"] < 1:
             reasons.append("max_sessions")
+        elif task.get("fresh") is False:
+            reasons.append("checkpoint_required")
     if state.get("handoff_depth", 0) >= 2 and not (task and state.get("earned_seq")):
         reasons.append("chain_without_progress")
     if state.get("auto_offered"):

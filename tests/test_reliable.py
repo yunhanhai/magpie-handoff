@@ -18,6 +18,8 @@ from runtime import observe
 
 root = fixture.path.parents[3]
 version = json.loads((fixture.path.parents[1] / ".codex-plugin/plugin.json").read_bytes())["version"]
+major, minor, patch_level = map(int, version.split("."))
+newer = f"{major}.{minor}.{patch_level + 1}"
 spec = importlib.util.spec_from_file_location("upgrade", root/"scripts/upgrade.py")
 upgrade = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(upgrade)
@@ -479,6 +481,10 @@ class Reliable(unittest.TestCase):
             with self.assertRaises(ValueError):
                 relay.recover(f.home,f.data/f.session,args)
             failed.return_value = failure
+            routes.return_value = relay.Routes(78,77,1,False,200,78,False)
+            with self.assertRaisesRegex(ValueError, "未核实的失败"):
+                relay.recover(f.home,f.data/f.session,args)
+            routes.return_value = relay.Routes(78,78,0,False,200,78,True)
             self.assertEqual("offered",relay.recover(f.home,f.data/f.session,args)["handoff_state"])
             with self.assertRaises(ValueError):
                 relay.recover(f.home,f.data/f.session,args)
@@ -533,10 +539,10 @@ class Reliable(unittest.TestCase):
         f.send(prompt="请继续")
         f.count(190000)
         with patch.object(fixture.h, "superseded", return_value=True), \
-                patch.object(fixture.h, "superseding_version", return_value="0.9.0"):
+                patch.object(fixture.h, "superseding_version", return_value=newer):
             message = str(f.send("PostToolUse"))
             self.assertIn(f"版本 {version}", message)
-            self.assertIn("0.9.0", message)
+            self.assertIn(newer, message)
             self.assertIn("重载", message)
             self.assertEqual({}, f.send("Stop", last_assistant_message="还有进度"))
             f.send(prompt=fixture.h.DISARM)
@@ -549,11 +555,11 @@ class Reliable(unittest.TestCase):
         f = self.f
         f.send(prompt="正式检查")
         f.count(100)
-        cache = f.home / "plugins/cache/handoff-local/pirten-handoff/0.9.0/.codex-plugin"
+        cache = f.home / "plugins/cache/handoff-local/pirten-handoff" / newer / ".codex-plugin"
         cache.mkdir(parents=True)
-        (cache / "plugin.json").write_text(json.dumps({"version": "0.9.0"}), encoding="utf8")
+        (cache / "plugin.json").write_text(json.dumps({"version": newer}), encoding="utf8")
         status = f.relay("doctor")
-        self.assertEqual({"runtime": version, "installed": "0.9.0", "status": "version_mismatch",
+        self.assertEqual({"runtime": version, "installed": newer, "status": "version_mismatch",
                           "action": "reload_host"}, status["version_check"])
 
     def test_release_preview_binds_cache_source_and_running_version(self):

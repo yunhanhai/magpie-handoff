@@ -226,6 +226,9 @@ def review_prompt(state, limit, info):
     if info:
         action = ("先用 next 核对，再独占 claim" if info["action"] == "next"
                   else "核实本会话仍持有该任务，继续上次 checkpoint 的下一步，不要重复 claim")
+        if info.get("phase"):
+            action = (f"核对 coordination.phase={info['phase']}。按主任务编排流程继续，"
+                      "分析未完不得发布，执行会话仅回传本项，主会话须独立复验")
         text += (f"按 $magpie-handoff 在 App 根目录核对编排 {state['follow']['id']} 的 status --verbose，"
                  f"任务 {info['task']}，{action}。")
         gaps = info.get("coverage", {})
@@ -348,7 +351,7 @@ def handle(ev, home, data, usage):
             if added:
                 s["n"] += 1
                 if (not subagent and not s.get("user_turn") and ev.get("permission_mode") != "plan"
-                        and continuation_settings(home)[1] == "bounded"):
+                        and (continuation_settings(home)[1] == "bounded" or auto_scope(home, ev["cwd"]) != "off")):
                     # A delegation still needs an independently verified receipt at Stop.
                     s.update(root_turn=turn, root_model=model)
                 if subagent:
@@ -477,7 +480,7 @@ def handle(ev, home, data, usage):
             # Desktop create_thread delivers a delegation, not a composer
             # submission. A verified receipt only enables the persistent policy.
             incoming = None
-            if ((during or (bounded and ref and (name == "Stop" or not s.get("delegated_from")))
+            if ((during or ((bounded or policy != "off") and ref and (name == "Stop" or not s.get("delegated_from")))
                  or (due and policy != "off" and not s.get("disable_auto")))
                     and not s.get("user_turn") and not s.get("auto_offered")
                     and not recovery and name in ("PostToolUse", "Stop")):
@@ -493,7 +496,8 @@ def handle(ev, home, data, usage):
             eligible = (policy != "off" and not s.get("disable_auto") and not s.get("auto_offered")
                         and s.get("pause_turn") != turn
                         and (s.get("handoff_depth", 0) < 2 or (info and s.get("earned_seq")))
-                        and (not info or (not info["reason"] and info["handoff_slots"] > 0))
+                        and (not info or (not info["reason"] and info["handoff_slots"] > 0
+                                          and info.get("fresh", True)))
                         and matched
                         and ev.get("permission_mode") != "plan" and not s.get("active_subagents")
                         and not recovery and s.get("failed_turn") != turn and s.get("mute") != turn
@@ -579,6 +583,16 @@ def handle(ev, home, data, usage):
                     result = context(name, "按最近输入增长、重试和剩余工作估算，已接近预警。"
                                      "有新证据时先 checkpoint 并整理剩余验收，继续获准工作。"
                                      "未到正式阈值，不得提前建聊或派发。")
+            elif due and line != MANUAL and not recovery and info and info.get("reason") in (
+                    "waiting_for_worker", "returned"):
+                pass  # Do not consume the parked lead's alert or restart a finished worker.
+            elif (due and line != MANUAL and not recovery and info and info.get("fresh") is False
+                  and info["handoff_slots"] > 0 and policy != "off" and matched and not s.get("auto_offered")
+                  and not s.get("disable_auto") and s.get("pause_turn") != turn and s.get("failed_turn") != turn):
+                if s.get("checkpoint_notice") != turn:
+                    s["checkpoint_notice"] = turn
+                    result = context(name, "主任务编排已到预警。先核实来源和实际进展，确有新证据才用 checkpoint "
+                                     "登记并写明下一步。无进展时停止，不得凑请求或自行建聊。")
             elif (due and line != MANUAL and not recovery and
                   (s.get("pause_turn") == turn or ev.get("permission_mode") == "plan"
                    or (info and info.get("reason") in ("completed", "paused", "stopped", "blocked")))):
