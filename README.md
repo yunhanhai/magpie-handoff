@@ -1,6 +1,10 @@
-# Pirten 会话交接 · Codex Desktop 试用版 0.8.0
+# Pirten 会话交接 · Codex Desktop 试用版 0.8.3
 
 用于 Windows 上经 Magpie 使用 Pirten 的本地桌面主会话。用量达到 **78 次模型请求尝试或最近一次输入 180,000 tokens** 时，在工具完成或下一条用户消息到来时提示模型整理进度。两项都是预警值，按用户描述的 100 次和 250K 上限留出余量，服务端的统计规则未经独立核实。
+
+0.8.3 修复同轮多次临时故障恢复后仍滞留手动交接的问题。已授权的自动派发仍须满足轮次、模型、并发、版本、任务预算与独占登记检查。手动备用链接以两个 ID 定位文件，避免复述长串中文百分号编码。自动派发保留原完整提示及 SHA256。
+
+0.8.2 在 Windows 上核实扩展路径和普通路径指向同一文件或目录后，共用会话目录检查和项目计数。升级前已经分开的记录仍需人工核对，避免合并重复计数。验收时分别检查六项审阅、自然事件的运行版本和当前项目的计数增长。
 
 ## 0.8.0 升级与持续执行
 
@@ -81,7 +85,7 @@ python -X utf8 -I -B $relay status --host $exe
 
 | 查询字段 | 判断方法 |
 | --- | --- |
-| cached_versions、installed_version、cli_version | 缓存版本、最高本地版本与所用脚本版本 |
+| cached_versions、installed_version、cli_version、version_check | 缓存版本、最高本地版本、所用脚本版本，以及运行回调和最高缓存的匹配状态。`version_check.status=version_mismatch` 时先停写并重载宿主，不能继续自动交接 |
 | host_ready、hooks、runtime_version | --host 启动独立只读探测，查询 hooks/list。每个事件记录实际脚本版本、时间和次数。空值表示无证据。旧版没有心跳，不能从配置推断已加载 |
 | user_submissions、identified_hook_requests、route_requests | 分别为新版观察到的提交事件、去重请求尝试和路由。App 接手不计作用户提交 |
 | during_count、next_during_request、stop_remaining、stop_blockers | 仅在指定请求的工具回调提示，错过不补发。停止复核必须有剩余预算 |
@@ -114,7 +118,7 @@ $status | Select-Object runtime_version, logged_hook_failures, last_failure, rou
 
 ### 临时失败与升级恢复
 
-0.6.0 对短暂超时、连接断开、EOF 和明确 502/503/504 等故障，每轮允许最多三次临时失败。只认去重后同轮、同模型的成功主请求，不在 Hook 中调用网络或主动重试。用户取消、明确额度、证书、鉴权、未知错误和过量失败不自动恢复。无事件时无法代宿主继续。超过预警优先交接，默认第 68 次后还预留 10 次到第 78 次，按本机 220k 压缩线，180k 提醒保留约 40k 输入空间。供应商实际额度需另核。第二次跨会话后继续自动派发还需关联任务及本轮新证据。
+对短暂超时、连接断开、EOF 和明确 502/503/504 等故障，每轮前三次由去重后同轮、同模型的成功主请求恢复。自 0.8.3 起，超出三次仍保留 retry_budget 计数。持久自动交接启用时，真实成功后进入 awaiting_tool，再收到匹配的主会话 PostToolUse 事件才记为 success_then_tool，重新核对交接条件。没有主动重试或额外模型请求。旧版已锁定的失败、用户取消、明确额度、证书、鉴权、未知错误均不自动解除。无事件时无法代宿主继续。超过预警优先交接，默认第 68 次后还预留 10 次到第 78 次，按本机 220k 压缩线，180k 提醒保留约 40k 输入空间。供应商实际额度需另核。第二次跨会话后继续自动派发还需关联任务及本轮新证据。
 
 升级前已启动、没有计数库或符合上文停滞条件的桌面首轮，可用 relay.py recover --host <桌面版程序> --transcript <当前记录> --repo <子目录> --id <编排> 只读检查。只适用于单次真实输入、已审阅、无错误路由、用户已开启当前持久范围、已有在途任务、进展及名额的会话。用 read_thread 核实当前要求和停止条件，确有未完工作、无其他写入且 due 为真才可追加一次 --offer。结果登记恢复轮次，已有计数保持不变，无库时只记已观察的路由，不写入 user_turn，不模拟 Hook，不增加授权。其后按 Skill 核验、移交和 dispatch。其他缺失事件、已结束会话或证据不足时只用旧链接核对。原链接可通过状态目录联接保留，实际 magpie-handoff 目录必须位于项目外，内部设置、计数与任务路径禁止重定向。
 
@@ -136,7 +140,7 @@ python -X utf8 -I -B $relay status
 
 开启后，达到预警值且仍有工作时，桌面端模型按 Hook 指令保存进度并通过 App 创建同目录新对话。没有工具回调时，正常停止也有一次复核机会。已完成、暂停、需要用户决定或存在未结束的子代理时不建聊。插件依赖 Codex 运行 Hook 和模型实际调用工具。若供应商已拒绝请求，需从恢复链接续接。主动发送「取消 Pirten 自动交接」可排除当前来源会话。
 
-`status` 中 `auto_handoff` 显示当前目录的持久范围，`automatic` 只表示原一次性登记。`hook_requests` 为核对前计数库中的累计值，包含先前从日志补入的请求。`identified_hook_requests` 按请求 ID 和尝试序号单独统计可去重的 Hook 事件，不含无 ID 事件，旧库缺少去重表时省略。`route_gap` 为日志比计数库多出的请求数。差距持续增大时核对 Hooks 的加载、信任和运行状态。更换插件文件可能让正在运行的旧会话停止接收事件，更新后要用新加载的会话验证。
+`status` 中 `auto_handoff` 显示当前目录的持久范围，`authorization_mode` 明确当前有效的是 `persistent`、`one_time`、`disabled` 或 `none`，`one_time_authorized` 和 `one_time_consumed` 分别表示一次性授权是否仍待使用及是否已经消耗。`automatic` 只表示当前仍有一次性授权，不代表持久配置。`hook_requests` 为核对前计数库中的累计值，包含先前从日志补入的请求。`identified_hook_requests` 按请求 ID 和尝试序号单独统计可去重的 Hook 事件，不含无 ID 事件，旧库缺少去重表时省略。`route_gap` 为日志比计数库多出的请求数。差距持续增大时核对 Hooks 的加载、信任和运行状态。更换插件文件可能让正在运行的旧会话停止接收事件，更新后要用新加载的会话验证。
 
 `handoff_state` 依次区分未触发、已提示（`offered` 或 `offered_stop`）、已独占登记（`reserved`）、已收到目标 ID（`created`）。后两者禁止重发。用 `target_thread` 检查新对话，用摘要对应的 `.claimed` 核实是否接手。登记只防止遵循流程的重复发送，不代表宿主已成功建聊。
 
@@ -261,7 +265,9 @@ $pending.marker
 $pending.skill
 ```
 
-2. 将 `marker` 原样放入交接摘要的“下一步”一行，同时注明原任务、Skill 位置及接手后需运行 `resume`。目标是子仓库时，独立或自动保存使用 `relay.py save --repo <相对目录>`。手动模板仍由 Stop 保存，文件只覆盖 App 根时，接续命令还会核对移交登记里的子目录和 Git 状态。不要为同一任务额外预留或重复建聊。
+2. 在“下一步”注明原任务、Skill 位置和 resume 要求。已关联的 Stop 模板、已获自动提示的 relay.py save --require-context 会读取本轮在途登记，将原标记写入摘要后才计算校验值。若已写入的标记仅有编排名误抄而任务和随机码一致，保存时改用登记值。存在多条标记、任务或随机码冲突则拒绝。独立保存须自行附原标记。目标是子仓库时，独立或自动保存使用 relay.py save --repo <相对目录>。手动模板由 Stop 保存，文件只覆盖 App 根时，接续命令还会核对移交登记里的子目录和 Git 状态。不要为同一任务额外预留或重复建聊。
+
+手动入口使用 $magpie-handoff resume --ref <来源会话ID>/<交接ID>。在原项目根执行 relay.py check --ref <原引用>，链接中有 --sha256 时一并传入。只解析该项目状态目录的指定文件，返回绝对路径供 resume 使用。旧绝对路径仍支持 --file。旧 Stop 摘要误抄 work 编号时，按 Skill 的中断恢复规则复核本人本轮输入、旧轮次、完整登记和原文件，再使用 --reviewed-marker。不能修改旧文件或直接改写任务登记。
 3. 新会话先核对现行规则、原始授权、脚本路径、工作区及旧会话停止写入的证据。在 App 根目录对指定文件执行只读 `relay.py check`，通过后用 `check --claim` 登记。将只读校验返回的 `sha256` 赋给 `$sha`，`$note` 为指定文件的绝对路径。重新设置 `$mission`、`$common` 和 `$task`，在 App 根目录执行下列命令。
 
 ```powershell

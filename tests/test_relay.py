@@ -51,7 +51,17 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.home / "magpie-handoff/projects", Path(saved["file"]).parents[2])
         query = parse_qs(urlparse(saved["link"]).query)
         self.assertEqual([str(self.project)], query["path"])
-        self.assertEqual([saved["prompt"]], query["prompt"])
+        ref = f"{self.source}/{Path(saved['file']).stem}"
+        self.assertEqual([f"$magpie-handoff resume --ref {ref} --sha256 {saved['sha256']}"], query["prompt"])
+        self.assertTrue(query["prompt"][0].isascii())
+        self.assertNotIn("%E", saved["link"].split("&prompt=")[1])
+        via_link = self.cli("check", "--ref", ref, "--sha256", saved["sha256"], thread=self.target)
+        self.assertEqual(saved["file"], via_link["file"])
+        self.assertEqual(SUMMARY.strip(), via_link["summary"])
+        self.assertIsNone(via_link["claimed_by"])
+        self.cli("check", "--ref", ref, "--sha256", "0" * 64, thread=self.target, ok=False)
+        for invalid in ("../" + ref, ref[:-1], ref + "/extra", ref.replace("/", "\\")):
+            self.cli("check", "--ref", invalid, "--claim", thread=self.target, ok=False)
         self.assertIn(saved["file"], saved["prompt"])
         self.assertIn(saved["sha256"], saved["prompt"])
         self.assertIn("全局 AGENTS.md", saved["prompt"])

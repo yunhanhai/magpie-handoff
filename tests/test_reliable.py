@@ -104,6 +104,49 @@ class Reliable(unittest.TestCase):
         self.assertEqual("legacy_unknown",s["last_failure"]["reason"])
         self.assertEqual("x",s["failed_turn"])
 
+    def test_persistent_retry_budget_requires_success_then_matching_progress(self):
+        f = self.f
+        f.send(prompt="修复并回归")
+        for n in range(4):
+            f.count(100, status="failed", error="502 EOF")
+            if n < 3:
+                f.count(100, status="completed")
+        f.send("PostToolUse")
+        self.assertEqual(f.turn, f.read_state()["failed_turn"])
+        f.count(100, status="completed")
+        for changed in (dict(turn_id=str(uuid4())), dict(model="pirten/other"),
+                        dict(permission_mode="plan"), dict(agent_id=str(uuid4()))):
+            f.send("PostToolUse", **changed)
+            self.assertEqual(f.turn, f.read_state()["failed_turn"])
+        f.count(180000, status="completed")
+        self.assertIn("create_thread", str(f.send("PostToolUse")))
+        self.assertEqual({}, f.send("PostToolUse"))
+        state = f.read_state()
+        self.assertNotIn("failed_turn", state)
+        self.assertEqual(4, state["last_failure"]["transients"])
+        self.assertEqual("success_then_tool", state["last_failure"]["evidence"])
+        self.assertEqual("offered", state["handoff_state"])
+
+    def test_excess_transients_never_clear_a_later_hard_failure_or_pause(self):
+        for error in ("certificate validation failed", "cancelled by user", "unknown", "insufficient_quota", None):
+            f = fixture.Hooks()
+            f.setUp()
+            try:
+                f.relay("config", "--auto-handoff", "all")
+                f.send(prompt="核对实际进展")
+                for _ in range(4):
+                    f.count(100, status="failed", error="503 timeout")
+                f.count(100, status="completed")
+                if error:
+                    f.count(100, status="failed", error=error)
+                else:
+                    f.send(prompt="先暂停")
+                f.count(180000, status="completed")
+                self.assertNotIn("create_thread", str(f.send("PostToolUse")))
+                self.assertEqual(f.turn, f.read_state()["failed_turn"])
+            finally:
+                f.doCleanups()
+
     def test_ordinary_work_no_implicit_authority_or_fake_milestones(self):
         f = self.f
         prompt = "请实现新功能并执行回归测试"
@@ -139,6 +182,45 @@ class Reliable(unittest.TestCase):
         self.assertEqual(2,result["stop_remaining"])
         self.assertEqual(version,result["runtime_version"])
         self.assertEqual(1,result["user_submissions"])
+
+    def test_legacy_stop_typo_requires_exact_user_marker_and_completed_source(self):
+        f = self.f
+        f.send(prompt="修复交接")
+        self.task("begin", "--objective", "验收", "--requirements", "验证交接")
+        marker = self.task("handoff", "--task", "work")["marker"]
+        wrong = marker.replace(f.turn, str(uuid4()))
+        note = f.data / f.session / (f.turn + ".md")
+        with patch.dict(os.environ, CODEX_HOME=str(f.home)):
+            saved = relay.save(note, f.cwd, f.session, f.turn, (
+                f"- 目标与验收　验证交接\n- 已做改动　work-{f.turn}\n- 验证结果　已核实\n"
+                f"- 下一步　{wrong} 继续审查\n- 约束与风险　只读\n"))
+        owner, f.session, turn = f.session, str(uuid4()), str(uuid4())
+        with closing(sqlite3.connect(f.home / "thread_history_1.sqlite")) as db:
+            db.execute("CREATE TABLE thread_turns(thread_id,turn_id,status,rollout_ordinal)")
+            db.execute("CREATE TABLE thread_items(thread_id,turn_id,item_id,item_type,item_json,rollout_ordinal)")
+            db.executemany("INSERT INTO thread_turns VALUES(?,?,'inProgress',1)", [(owner,f.turn),(f.session,turn)])
+            def submit(text):
+                payload = json.dumps(dict(content=[dict(type="text", text=text)]))
+                db.execute("INSERT INTO thread_items VALUES(?,?,?, 'userMessage',?, "
+                           "(SELECT count(*)+2 FROM thread_items))", (f.session,turn,str(uuid4()),payload))
+                db.commit()
+            submit(f"{note} {marker}")
+            args = ("resume", "--task", "work", "--file", str(note), "--sha256", saved["sha256"])
+            checked = (*args, "--reviewed-marker", marker)
+            self.task(*checked, ok=False)
+            f.relay("check", "--file", str(note), "--claim")
+            self.task(*checked, ok=False)
+            db.execute("UPDATE thread_turns SET status='completed' WHERE thread_id=?", (owner,))
+            for bad in (str(note), marker, f"{note} {wrong}", f"{note} {marker} {wrong}"):
+                submit(bad)
+                self.task(*checked, ok=False)
+            submit(f"{note} {marker}")
+            self.task(*args, ok=False)
+            self.task(*args, "--reviewed-marker", wrong, ok=False)
+            resumed = self.task(*checked)
+            self.assertEqual((2, 1), (resumed["session_count"], resumed["task"]["attempts"]))
+            self.assertEqual(saved["sha256"], relay.digest(note.read_bytes()))
+            self.task(*checked, ok=False)
 
     def test_ordinary_questions_plan_and_pause(self):
         for prompt in ("请问如何修复", "只分析升级影响","停止开发","怎么测试？"):
@@ -450,14 +532,29 @@ class Reliable(unittest.TestCase):
         f = self.f
         f.send(prompt="请继续")
         f.count(190000)
-        with patch.object(fixture.h, "superseded", return_value=True):
-            self.assertIn("重载", str(f.send("PostToolUse")))
+        with patch.object(fixture.h, "superseded", return_value=True), \
+                patch.object(fixture.h, "superseding_version", return_value="0.9.0"):
+            message = str(f.send("PostToolUse"))
+            self.assertIn(f"版本 {version}", message)
+            self.assertIn("0.9.0", message)
+            self.assertIn("重载", message)
             self.assertEqual({}, f.send("Stop", last_assistant_message="还有进度"))
             f.send(prompt=fixture.h.DISARM)
         state = f.read_state()
         self.assertTrue(state["disable_auto"])
         self.assertNotIn("auto_offered", state)
         self.assertEqual(1, state["n"])
+
+    def test_status_exposes_version_check_action(self):
+        f = self.f
+        f.send(prompt="正式检查")
+        f.count(100)
+        cache = f.home / "plugins/cache/handoff-local/pirten-handoff/0.9.0/.codex-plugin"
+        cache.mkdir(parents=True)
+        (cache / "plugin.json").write_text(json.dumps({"version": "0.9.0"}), encoding="utf8")
+        status = f.relay("doctor")
+        self.assertEqual({"runtime": version, "installed": "0.9.0", "status": "version_mismatch",
+                          "action": "reload_host"}, status["version_check"])
 
     def test_release_preview_binds_cache_source_and_running_version(self):
         f = self.f

@@ -26,7 +26,8 @@ FILES = (".codex-plugin/plugin.json", "hooks/hooks.json", "hooks/handoff.py", "h
 
 
 def hashes(root):
-    actual = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
+              if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
     if actual != set(FILES) or any((root / name).resolve() != root / name for name in FILES):
         raise ValueError("插件文件不完整、含额外文件或存在重定向")
     return {name:hashlib.sha256((root / name).read_bytes()).hexdigest() for name in FILES}
@@ -85,10 +86,7 @@ def session_versions(plugin, home, sessions):
             row = db.execute("SELECT cwd FROM threads WHERE id=?", (tid,)).fetchone()
             if not row or not row[0] or not Path(row[0]).is_dir() or not relay.ID.fullmatch(tid):
                 continue
-            # Desktop stores extended Windows paths. Hooks usually receive drive paths.
-            cwd = row[0]
-            if os.name == "nt" and cwd.startswith("\\\\?\\"):
-                cwd = "\\\\" + cwd[8:] if cwd.startswith("\\\\?\\UNC\\") else cwd[4:]
+            cwd = relay.desktop_path(row[0])
             folder = relay.project_dir(home, cwd) / tid
             path = relay.counter_path(folder, home/"plugins/data/pirten-handoff-handoff-local", cwd)
             if not path.is_file():

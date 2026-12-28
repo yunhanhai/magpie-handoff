@@ -226,6 +226,56 @@ class Bounded(unittest.TestCase):
         self.assertEqual("block", self.stop()["decision"])
         self.assertNotIn("user_turn", self.f.read_state())
 
+    def test_stop_binds_real_marker_before_checksum_and_resume(self):
+        self.start()
+        self.f.count(hooks.h.TOKENS)
+        self.f.send("PostToolUse")
+        marker = self.mission("handoff", "--task", "first")["marker"]
+        typo = marker.replace("review-run", "review-mistyped")
+        message = hooks.h.TITLE + "\n" + "\n".join(
+            "- " + k + "　" + (typo if k == "下一步" else "已核对")
+            for k in hooks.h.FIELDS + hooks.h.CONTEXT_FIELDS)
+        self.stop(message=message)
+        source = self.f.session
+        self.f.session = str(uuid4())
+        result = self.f.relay("check", "--ref", source + "/" + self.f.turn, "--claim")
+        self.assertIn(marker, result["summary"])
+        self.assertNotIn(typo, result["summary"])
+        resumed = self.mission("resume", "--task", "first", "--file", result["file"], "--sha256", result["sha256"])
+        self.assertEqual(2, resumed["session_count"])
+
+    def test_automatic_offer_binds_marker_and_dispatches_once_after_retry_budget(self):
+        f = self.f
+        f.relay("config", "--auto-handoff", "all")
+        self.start()
+        self.point("verified")
+        for _ in range(4):
+            f.count(100, status="failed", error="unexpected EOF")
+        f.count(hooks.h.TOKENS, status="completed")
+        self.assertIn("create_thread", str(f.send("PostToolUse")))
+        marker = self.mission("handoff", "--task", "first")["marker"]
+        body = "\n".join("- " + k + "　按核实的进度继续" for k in hooks.h.FIELDS + hooks.h.CONTEXT_FIELDS)
+        def save(body, ok):
+            note = f.home / "review.md"
+            note.write_text(body, encoding="utf-8")
+            return f.relay("save", "--require-context", "--repo", self.project.name, "--summary", str(note), ok=ok)
+        save(body.replace("下一步　", "下一步　" + marker.replace("first", "other")), False)
+        save(body.replace("下一步　", "下一步　" + marker[:-4] + "xyz]"), False)
+        saved = save(body, True)
+        args = ("--file", saved["file"], "--sha256", saved["sha256"])
+        checked = f.relay("check", *args)
+        self.assertEqual(1, checked["summary"].count(marker))
+        reserved = f.relay("dispatch", *args)
+        self.assertEqual("reserved", reserved["handoff_state"])
+        self.assertIn(saved["sha256"], reserved["prompt"])
+        self.assertIn(saved["file"], reserved["prompt"])
+        f.relay("dispatch", *args, ok=False)
+        target = str(uuid4())
+        self.assertEqual(target, f.relay("dispatch", *args, "--created", target)["target_thread"])
+        f.session = target
+        f.relay("check", *args, "--claim")
+        self.assertEqual(2, self.mission("resume", "--task", "first", *args)["session_count"])
+
     def test_handoff_has_priority_and_dispatch_requires_live_marker(self):
         self.f.relay("config", "--auto-handoff", "all")
         self.start()

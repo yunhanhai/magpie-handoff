@@ -177,6 +177,11 @@ def report(result, home, folder, host=None, advice=None):
     version = result["runtime_version"]
     result["lifecycle"] = ("runtime_unobserved" if not version else
                            "version_mismatch" if version != result["installed_version"] else "current")
+    result["version_check"] = dict(runtime=version, installed=result["installed_version"],
+                                    status=result["lifecycle"],
+                                    action=("reload_host" if result["lifecycle"] == "version_mismatch"
+                                            else "observe_natural_event" if result["lifecycle"] == "runtime_unobserved"
+                                            else "none"))
     result["stop_remaining"] = max(0, result["stop_limit"] - result["stop_passes"])
     result["due"] = bool(result.get("hard_stop") or not result["requests_remaining"] or not result["tokens_remaining"])
     floor = max(state.get("last_during_request") or 0, state.get("during_floor", 0))

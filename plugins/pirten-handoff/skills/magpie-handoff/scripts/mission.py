@@ -1025,6 +1025,41 @@ def _relay():
     return relay
 
 
+def _reviewed_marker(args, receipt, expected, relay):
+    """A legacy Stop note may have a mistyped work ID. Require an independent Desktop user item."""
+    if (getattr(args, "reviewed_marker", None) != expected
+            or args.session != os.environ.get("CODEX_THREAD_ID")
+            or args.id != "work-" + receipt["turn"]
+            or args.id not in relay.field_values(receipt["summary"], "已做改动")[0]):
+        return False
+    steps = relay.field_values(receipt["summary"], "下一步")[0]
+    ids = re.findall(r"\[mission=(work-" + relay.ID.pattern + r") ", steps)
+    if (steps.count("[mission=") != 1 or len(ids) != 1 or ids[0] == args.id
+            or expected.replace("[mission=" + args.id + " ", "[mission=" + ids[0] + " ") not in steps):
+        return False
+    path = _home() / "thread_history_1.sqlite"
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=1)) as history:
+        def latest(session):
+            return history.execute("SELECT turn_id,status FROM thread_turns WHERE thread_id=? "
+                                   "ORDER BY rollout_ordinal DESC LIMIT 1", (session,)).fetchone()
+
+        current = latest(args.session)
+        if (not current or current[1] != "inProgress"
+                or latest(receipt["source"]) != (receipt["turn"], "completed")):
+            return False
+        rows = history.execute("SELECT item_json FROM thread_items WHERE thread_id=? AND turn_id=? "
+                               "AND item_type='userMessage' ORDER BY rollout_ordinal DESC LIMIT 1",
+                               (args.session, current[0])).fetchone()
+        if not rows:
+            return False
+        lines = [line for part in json.loads(rows[0])["content"] if part.get("type") == "text"
+                 for line in part["text"].splitlines()]
+        return (sum(line.count("[mission=") for line in lines) == 1
+                and any(str(args.file.resolve()) in line and expected in line for line in lines))
+
+
 def _check_receipt(args, pending, owner):
     """Read an existing receipt. A Stop note may only cover the App root."""
     if not re.fullmatch(r"[0-9a-fA-F]{64}", args.sha256):
@@ -1035,8 +1070,15 @@ def _check_receipt(args, pending, owner):
     if receipt.get("claimed_by") != args.session:
         raise ValueError("必须先核实旧会话停止写入，再用 relay.py check --claim 登记本会话")
     next_steps = relay.field_values(receipt["summary"], "下一步")
-    if receipt["source"] != owner or not any(pending["marker"] in line for line in next_steps):
-        raise ValueError("交接来源或下一步中的移交标记与任务登记不匹配")
+    if receipt["source"] != owner:
+        raise ValueError("交接来源与任务登记不匹配")
+    if not any(pending["marker"] in line for line in next_steps):
+        if _reviewed_marker(args, receipt, pending["marker"], relay):
+            receipt["reviewed_marker"] = True
+        else:
+            raise ValueError("交接来源或下一步中的移交标记与任务登记不匹配")
+    elif getattr(args, "reviewed_marker", None) is not None:
+        raise ValueError("原标记已匹配，请使用普通 resume")
     if not root.samefile(pending["root"]):
         raise ValueError("App 项目根与原移交登记不符")
     project = relay.scope(root, pending["repo"])
@@ -1095,7 +1137,8 @@ def transfer(args):
         del task["pending_handoff"]
         task["owner_session"] = args.session
         state["session_count"] += 1
-        _event(state, "resumed", task=args.task, session=args.session, source=owner, turn=receipt["turn"])
+        _event(state, "resumed", task=args.task, session=args.session, source=owner, turn=receipt["turn"],
+               reviewed_marker=receipt.get("reviewed_marker", False))
         _write(path, state)
     return {"ok": True, "task": _public_task(task), "session_count": state["session_count"]}
 
@@ -1426,6 +1469,7 @@ def main():
         if name == "resume":
             command.add_argument("--file", required=True, type=Path)
             command.add_argument("--sha256", required=True)
+            command.add_argument("--reviewed-marker", help="仅复核旧 Stop 摘要误抄的 work 编号，须本轮用户提供原标记和路径")
         command.set_defaults(handler=transfer)
     finish = sub.add_parser("complete")
     finish.add_argument("--confirm-review")

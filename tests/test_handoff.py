@@ -77,6 +77,35 @@ class Hooks(unittest.TestCase):
         finally:
             db.close()
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended paths")
+    def test_extended_desktop_paths_share_the_existing_counter(self):
+        extended = "\\\\?\\"
+        fields = dict(cwd=extended + str(self.cwd),
+                      transcript_path=extended + str(self.transcript))
+        self.assertEqual(self.data, h.project_dir(self.home, fields["cwd"]))
+        self.send(prompt="核对桌面事件归属", **fields)
+        self.count(1250, **fields)
+        self.send("PostToolUse", **fields)
+        self.count(1400)
+        observed = self.relay("status")
+        self.assertEqual(2, observed["identified_hook_requests"])
+        self.assertEqual(self.turn, observed["user_turn"])
+        self.assertEqual(1, observed["hooks"]["PostToolUse"]["runs"])
+        self.assertEqual(1400, observed["input_tokens"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended paths")
+    def test_extended_paths_retain_session_and_state_boundaries(self):
+        extended = "\\\\?\\"
+        outside = self.home / "sessions-other" / "copy.jsonl"
+        outside.parent.mkdir()
+        outside.write_bytes(self.transcript.read_bytes())
+        self.send(prompt=h.MANUAL, transcript_path=extended + str(outside))
+        self.assertFalse(self.data.exists())
+        os.environ["AGENT_SKILL_STATE_DIR"] = str(self.cwd / "state")
+        with self.assertRaisesRegex(ValueError, "项目目录内"):
+            self.send(prompt=h.MANUAL, cwd=extended + str(self.cwd))
+        self.assertFalse((self.cwd / "state").exists())
+
     def test_ignore_non_pirten_and_wrong_sessions(self):
         for args in (dict(model="xingchiapi/test"), dict(model="pirten-else/test"),
                      dict(model="test"), dict(agent_id="child"), dict(session_id=str(uuid4())),
@@ -437,13 +466,20 @@ class Hooks(unittest.TestCase):
         note = self.data / self.session / (self.turn + ".md")
         self.assertEqual(str(note.parent), self.relay("status")["directory"])
         self.assertFalse(self.legacy.exists())
-        self.assertIn(str(note), params["prompt"][0])
+        ref = f"{self.session}/{self.turn}"
+        self.assertEqual([f"$magpie-handoff resume --ref {ref}"], params["prompt"])
+        self.assertTrue(params["prompt"][0].isascii())
+        self.assertNotIn("%E", url.split("&prompt=")[1])
         self.assertFalse(note.exists())
         self.send("Stop", last_assistant_message=h.TITLE+"\n- 下一步　继续")
         self.assertFalse(note.exists())
         text = h.TITLE + "\n" + "\n".join("- "+k+"　原文" for k in h.FIELDS)
         text += "\n- 阶段进展　早期要求已回顾\n- 近期关键操作　已完成测试"
-        self.send("Stop", last_assistant_message=text)
+        fallback = self.send("Stop", last_assistant_message=text + "\n[打开同目录的新对话](" + url + "%E6 摘要)")
+        safe_url = fallback["systemMessage"].splitlines()[-1]
+        repaired = parse_qs(urlparse(safe_url).query, errors="strict")["prompt"][0]
+        self.assertTrue(repaired.startswith(params["prompt"][0] + " --sha256 "))
+        self.assertEqual(str(note), self.relay("check", "--ref", ref, "--sha256", repaired.split()[-1])["file"])
         self.send("Stop", last_assistant_message=text.replace("原文","修改"))
         self.assertIn("原文", note.read_text(encoding="utf-8"))
         self.assertNotIn("修改", note.read_text(encoding="utf-8"))
@@ -509,6 +545,24 @@ class Hooks(unittest.TestCase):
         self.assertEqual({}, self.send("PostToolUse"))
         self.turn = str(uuid4())
         self.assertNotIn("create_thread", str(self.send()))
+
+    def test_status_distinguishes_persistent_and_one_time_authorization(self):
+        self.relay("config", "--auto-handoff", "all")
+        self.send(prompt="修复并验证")
+        persistent = self.relay("status")
+        self.assertEqual("persistent", persistent["authorization_mode"])
+        self.assertEqual("all", persistent["authorization_scope"])
+        self.turn = str(uuid4())
+        self.send(prompt=h.ARM)
+        one_time = self.relay("status")
+        self.assertEqual("one_time", one_time["authorization_mode"])
+        self.assertTrue(one_time["one_time_authorized"])
+        self.assertEqual(self.turn, one_time["authorization_turn"])
+        self.turn = str(uuid4())
+        self.send(prompt=h.DISARM)
+        disabled = self.relay("status")
+        self.assertEqual("disabled", disabled["authorization_mode"])
+        self.assertFalse(disabled["one_time_authorized"])
 
     def test_model_change_before_threshold_clears_grant(self):
         self.send()

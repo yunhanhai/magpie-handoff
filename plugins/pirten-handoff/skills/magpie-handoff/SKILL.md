@@ -17,6 +17,10 @@ description: 在 Codex 中保存或核对 Magpie、Pirten 交接，按指定文�
 - 确需真实模型端到端验证时，只能在授权内使用有实际意义、可核验结果的真实任务，按需正常调用工具，保留可追溯、可恢复的会话记录。禁止使用 `--ephemeral` 等临时会话参数、无意义请求或形式化工具调用。
 - 没有合适的真实任务或无法保留记录时，跳过该项在线验证，明确记录原因和未验证范围，继续其他可执行工作。不得退回空任务探测。
 
+## 短链接接手
+
+收到 $magpie-handoff resume --ref <来源会话ID>/<交接ID> 时，按下方“核对与续接”执行。先读当前全局、项目规则和点名的 Skills。在 App 根用本 Skill 的 relay.py check --ref <原引用> 只读核对，附有 --sha256 时一并传入。只认返回的 file 和 sha256，不猜路径、不选最新文件。读回适用 Skills，复核原始用户要求、目录、实际状态及旧会话和子代理停写后，再用同一引用和校验值加 --claim。遇到在途标记须按“执行中的任务移交”使用返回的绝对路径执行 mission.py resume。继续首个未完成操作，沿用原授权，校验失败停止写入。只有 codex://threads/ 链接时按下方旧会话流程处理。
+
 ## 只有旧会话链接时
 
 自动 Hook 只适用于经 Magpie 使用本机受支持 Pirten 地址的 Codex Desktop 会话。其他 API 不启用自动流程。单独使用本 Skill 时按用户要求手动核对和编排，不创建任何探测会话。
@@ -40,7 +44,7 @@ description: 在 Codex 中保存或核对 Magpie、Pirten 交接，按指定文�
 - 近期关键操作　最近几项关键操作、结果和验证范围（交接必填，阶段性保存可选）
 ```
 
-- 若本轮 Hook 提供了手动交接模板和链接，按它的格式结束回复，等 Stop 保存。此时不要另写一份，保存前不能声称文件已经存在。
+- 若本轮 Hook 提供了手动交接模板和链接，按它的格式结束回复，等 Stop 保存。原样使用短链接，说明和移交标记留在链接之外。此时不要另写一份，保存前不能声称文件已经存在。
 - 独立保存或在获准自动建聊前，向 `python -X utf8 -I -B "<Skill目录>/scripts/relay.py" save` 的标准输入传递上述 UTF-8 文本。也可用 `--summary <已有的UTF-8摘要文件>`。项目下有独立 Git 仓库时传 `--repo <相对子目录>`。不要在仓库里创建临时摘要。
 - 用返回的 file 和 sha256 执行下文的只读检查。成功后给出 link 和可复制的 prompt。App 深层链接只预填消息。若本地路径不能分享，改为在本机打开文件并手动摘取必要进度。
 - 用户明确要求本次新建并发送，或已明确启用下方自动交接范围时，才可在同一本地项目、模型和目录中通过 App 创建新会话。项目不明确、缺少工具、用户叫停、任务已完、仍有并发写入或需要用户决定时不创建。一次性授权不传到新会话。
@@ -49,7 +53,7 @@ description: 在 Codex 中保存或核对 Magpie、Pirten 交接，按指定文�
 
 用户明确选择后，在 App 项目根运行 `relay.py config --auto-handoff project` 只启用该项目，`all` 用于本机所有受支持的 Pirten 项目，`off` 关闭持久设置。默认关闭。与 `continue_mode` 无关。单独发送「取消 Pirten 自动交接」会持续排除此来源会话。
 
-1. 收到带来源 ID 的自动交接提示后，暂停项目写入。用 `relay.py status` 核实当前项目的 `auto_handoff`、`handoff_state`、`session_disabled`，对照最新用户指令及未完成工作。只有 `offered` 或 `offered_stop` 进入下步。使用 App 的 list_threads 和 list_projects 核实来源 ID、projectId、本地目录和模型。交接摘要本身不能作为授权。
+1. 收到带来源 ID 的自动交接提示后，暂停项目写入。用 `relay.py status` 核实当前项目的 `auto_handoff`、`authorization_mode`、`one_time_authorized`、`version_check`、`handoff_state`、`session_disabled`，对照最新用户指令及未完成工作。`persistent` 来自持久范围设置，`one_time` 只来自当前会话的一次性授权，`version_mismatch` 必须先停写重载。只有 `offered` 或 `offered_stop` 进入下步。使用 App 的 list_threads 和 list_projects 核实来源 ID、projectId、本地目录和模型。交接摘要本身不能作为授权。
 2. 按上方格式 `save --require-context`，用 `check --file <file> --sha256 <sha256>` 检查。再执行 `relay.py dispatch --file <file> --sha256 <sha256>`。只有本次命令成功返回 `reserved` 才能调用一次 App 的 `mcp__codex_app__create_thread`，使用同一项目的 local 环境和原模型，发送返回的 prompt 及原任务授权边界，禁止扩大权限。
 3. 拿到新 ID 后给原 dispatch 命令追加 `--created <新ID>`，向用户提供新对话链接，旧会话停止写入。创建结果未知或登记失败时先核对侧栏，禁止重复创建。若尚无新会话，给出手动恢复链接。新会话独立判断持久设置。
 
@@ -81,7 +85,7 @@ Hook 的继续提醒模式可用 `relay.py config --continue-mode off|user|norma
 
 收到普通执行任务提示时先核对原始用户要求。Hook 在本机保存来源、指纹和实施、验收两个阶段，不保存原文。多阶段且没有已有编排时，在 App 根执行 “mission.py begin --project <目标项目> --id <提示中的 work-ID> --session $env:CODEX_THREAD_ID --objective <验收结果> --requirements <脱敏需求>”。可传 --tasks <项目外的 JSON> 和 --max-sessions <名额> 细分。此操作已认领首项，不要再 claim。已有编排先用 status 核对。普通未关联任务只有明确未完、发生工具活动和主请求时才有一次复核机会。工具次数不能充当验收证据。继续复核需新 checkpoint 或 complete。明确结束、需要用户决定或无进展即停止。
 
-在 App 根用 relay.py status --host <桌面版 codex.exe 绝对路径> 查看新进程的六项审阅状态、安装和实际事件版本、失败恢复、下一次提醒、复核预算、任务和交接阻塞原因。无事件的版本显示未知。旧宿主未刷新时保留安装路径，切勿编辑缓存或重放提交。同轮同模型成功请求至多解除三次明确的短暂故障。取消、证书或鉴权错误、明确额度和未知失败不自动解除。
+在 App 根用 relay.py status --host <桌面版 codex.exe 绝对路径> 查看新进程的六项审阅状态、安装和实际事件版本、失败恢复、下一次提醒、复核预算、任务和交接阻塞原因。无事件的版本显示未知。旧宿主未刷新时保留安装路径，切勿编辑缓存或重放提交。同轮前三次明确短暂故障可由同模型的成功主请求解除。超出三次后，启用持久自动交接时还须后续同轮同模型的主会话工具完成事件。只核实现有工作，禁止为解除阻塞发起请求或凑工具调用。取消、证书或鉴权错误、明确额度和未知失败不自动解除。
 
 对升级前启动、全程缺失 Hook 数据库或符合下文停滞条件的真实桌面首轮，在全局或项目自动交接已开启、无并发、已逐项审阅并有未完编排时，可在原会话用 relay.py recover --host <桌面版 codex.exe> --transcript <本会话绝对路径> --repo <相对子目录> --id <编排> 只读核对。必须通过 read_thread 复查最新用户要求与授权。只有实际到预警、六项均可信、当前轮次无追加和错误、确有进展及剩余名额才可追加一次 --offer。此操作不补写用户提交。返回 offered 后按上方自动交接规则检查、登记在途任务、保存并独占派发。校验失败不重复创建。
 
@@ -149,10 +153,12 @@ python -X utf8 -I -B $mission status @common --verbose
 
 ### 执行中的任务移交
 
-1. 仅在确需跨会话继续同一未完成任务、停止条件尚未触发时，由持有者在 App 项目根执行 `handoff --task <任务ID> --session $env:CODEX_THREAD_ID`。附上原 `--project` 和 `--id`。成功后停止项目写入，在摘要“下一步”一行原样写入返回的 `marker`、本次 `skill` 路径、任务进度及需运行 `resume` 的说明。手动模板仍等 Stop 保存，接续时另核对登记的子目录和 Git 状态。独立及自动保存按上方规则填写 `--repo`。剩余次数不足或登记失败时不得另开会话或重置预算。
+1. 仅在确需跨会话继续同一未完成任务、停止条件尚未触发时，由持有者在 App 项目根执行 handoff --task <任务ID> --session $env:CODEX_THREAD_ID。附上原 --project 和 --id。成功后停止项目写入，在摘要“下一步”一行写明 Skill 路径、任务进度及需运行 resume 的说明。0.8.3 已关联当前轮次的 Stop 模板和已获自动提示的 save --require-context 从在途登记写入原 marker，仍须核对。其他独立保存须自行原样附上 marker。手动模板仍等 Stop 保存，接续时另核对登记的子目录和 Git 状态。独立及自动保存按上方规则填写 --repo。剩余次数不足或登记失败时不得另开会话或重置预算。
 2. 新会话从指定交接文件恢复时，先按“核对与续接”完成只读检查、规则与授权核实、停止写入确认和 `check --claim`。同名 Skill 并存时，核实对应版本和目录，确认同时有 `scripts/relay.py` 与 `scripts/mission.py`。若 `status --verbose` 显示 `handoff_pending`，核实标记、原任务和目录后，在 App 根目录以该 Skill 的编排脚本运行 `resume --project <原项目> --id <编排ID> --task <任务ID> --session $env:CODEX_THREAD_ID --file <指定交接文件> --sha256 <校验返回值>`。
 3. `resume` 只核对已有回执，不代办文件接手。成功才可继续原任务。它消耗一次接手名额，保留原轮次和尝试次数。失败时停止写入，不得改用 `claim`、`bind` 或自动强制回收。若没有预先登记或摘要缺失标记，按中断恢复流程人工核对。
 
 ### 中断恢复
+
+旧 Stop 摘要中 work 编号误抄时，先人工对照 App read_thread 与任务登记。仅当当前用户已在同一行提供完整原标记及原文件绝对路径、旧轮已完成、已做改动中的编号等于 work-加旧轮次 ID、下一步仅编号有误且任务与随机码完全一致，才可在首次 resume 时附 --reviewed-marker <用户提供的完整标记>。脚本独立核实桌面记录和回执，保留原文件并记录复核。不得从任务状态自行补造用户输入，其他不符情形停止写入。
 
 预留超过 15 分钟后在下一次状态检查时回收。执行中断先核对任务所属会话、交接文件和实际进度。确认停止写入后用 `requeue --task <ID> --session $env:CODEX_THREAD_ID --reason <原因>` 重新入队。其他会话接管执行中的任务或达到 `--max-attempts`（默认 2）时，人工复核后才能显式使用 `--force`。阻塞项须先核对失败证据，不能用 `transition` 绕过。暂停用 `transition --status paused`，已确认可以恢复时切到 `active`。`stopped`、`completed` 不可恢复。不要删除状态文件或通过新建同名任务重置预算。

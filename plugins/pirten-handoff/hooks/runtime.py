@@ -25,15 +25,25 @@ UNFINISHED = re.compile(r"仍(?:有|待|需)|尚(?:有|需|待|未)|未完成|�
                         r"\b(?:pending|remaining|next step|still need)\b", re.I)
 
 
-def superseded(home):
-    """An older process can still receive callbacks after a newer cache is staged."""
+def superseding_version(home):
+    """Return the newest cached version when it is newer than this callback."""
     cache = home / "plugins/cache/handoff-local/pirten-handoff"
     if Path(__file__).resolve().parents[1] != cache / VERSION:
-        return False
+        return None
     current = tuple(map(int, VERSION.split(".")))
-    return any(tuple(map(int, child.name.split("."))) > current
-               for child in cache.iterdir() if re.fullmatch(r"\d+\.\d+\.\d+", child.name)
-               and (child / ".codex-plugin/plugin.json").is_file())
+    try:
+        versions = [child.name for child in cache.iterdir()
+                    if re.fullmatch(r"\d+\.\d+\.\d+", child.name)
+                    and (child / ".codex-plugin/plugin.json").is_file()
+                    and tuple(map(int, child.name.split("."))) > current]
+    except OSError:
+        return None
+    return max(versions, key=lambda value: tuple(map(int, value.split("."))), default=None)
+
+
+def superseded(home):
+    """An older process can still receive callbacks after a newer cache is staged."""
+    return superseding_version(home) is not None
 
 
 def record_event(db, event):
@@ -79,8 +89,9 @@ def observe(state, event):
         if reason == "transient" and count > MAX_TRANSIENT:
             reason = "retry_budget"
         state["failed_turn"] = turn
+        recoverable = reason in ("transient", "retry_budget")
         state["last_failure"] = dict(turn=turn, model=model, reason=reason, transients=count,
-                                     recovery="awaiting_success" if reason == "transient" else "blocked",
+                                     recovery="awaiting_success" if recoverable else "blocked",
                                      at_request=state["n"], attempt=event.get("attempt_number") or 1,
                                      request_hash=hashlib.sha256(str(event.get("request_id")).encode()).hexdigest())
         if reason == "quota":
@@ -96,9 +107,29 @@ def observe(state, event):
     same = hashlib.sha256(str(event["request_id"]).encode()).hexdigest() == fail["request_hash"]
     if same and (event.get("attempt_number") or 1) <= fail["attempt"]:
         return
+    if fail["reason"] == "retry_budget":
+        # Keep the per-turn budget. Excess failures require a second, independent
+        # sign of progress; a success alone cannot restart Stop or dispatch.
+        fail.update(recovery="awaiting_tool", success_at=state["n"])
+        return
     fail.update(recovery="recovered", recovered_at=state["n"],
                 evidence="higher_attempt" if same else "new_successful_request")
     state.pop("failed_turn", None)
+
+
+def confirm_progress(state, event):
+    """Only a later root tool event may corroborate the post-budget recovery."""
+    fail = state.get("last_failure", {})
+    turn = event["turn_id"]
+    if (fail.get("reason") != "retry_budget" or fail.get("recovery") != "awaiting_tool"
+            or fail.get("turn") != turn or state.get("failed_turn") != turn
+            or fail.get("model") != event["model"] or event["hook_event_name"] != "PostToolUse"
+            or event.get("agent_id") or event.get("permission_mode") == "plan"
+            or state.get("hard_stop") or state.get("disable_auto") or state.get("active_subagents")
+            or any(state.get(k) == turn for k in ("pause_turn", "mute", "asked", "follow_conflict"))):
+        return
+    fail.update(recovery="recovered", recovered_at=state["n"], evidence="success_then_tool")
+    state.pop("failed_turn")
 
 
 def ordinary(state, line, turn, tid):

@@ -9,13 +9,14 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/magpie-handoff/scripts"))
 from relay import (CONTEXT_FIELDS, FIELDS, OPTIONAL_FIELDS, ID, PIRTEN_MODEL,
-                   continuation_limits, during_scope,
+                   continuation_limits, desktop_path, during_scope,
                    auto_scope, continuation_settings, counter_path, limit_error, new_chat,
                    new_chat_from_thread, project_dir, ensure_external_state, reconcile_routes, save,
                    thresholds, usage_stats, verified_delegation, pirten_route)
 from mission import progress
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runtime import record_event, observe, ordinary, superseded, UNFINISHED
+from runtime import (VERSION, record_event, observe, confirm_progress, ordinary, superseded,
+                     superseding_version, UNFINISHED)
 
 REQUESTS, TOKENS = thresholds()
 ARM = "允许 Pirten 在本会话自动新建对话并发送一次交接摘要"
@@ -48,7 +49,7 @@ def identify(event, home, data):
         return
     if not ID.fullmatch(event.get("turn_id") or "") or not event.get("transcript_path"):
         return
-    path = Path(event["transcript_path"]).resolve()
+    path = desktop_path(event["transcript_path"])
     if not path.is_relative_to(home / "sessions"):
         return
     with path.open("rb") as source:
@@ -130,7 +131,8 @@ def guidance(count, tokens, link, auto, model, manual=False, child_note="", appr
     return (f"Pirten 交接提示。已观察约 {count} 次请求，主会话最近输入约 {tokens} tokens。{child_note}"
             + action + "遵守用户最新要求，摘要只包含进度，排除密钥、私密原文和无关日志。"
             + how + "\n手动方式请在最终答复中严格按以下格式结尾，每项写明内容。"
-            "插件会在 Stop 时保存这部分，勿自行覆盖 HANDOFF.md。保留链接原文。\n"
+            "插件会在 Stop 时保存这部分，勿自行覆盖 HANDOFF.md。短链接逐字保留，禁止往链接中追加说明或标记。"
+            "关联编排有未完成任务时先核对名额并执行 mission.py handoff，已登记则复用，插件自动写入标记。\n"
             + TITLE + "\n" + "\n".join("- " + f + "　" + hint for f, hint in zip(FIELDS, (
                 "原目标与通过标准", "列出已改文件和关键函数", "已执行的命令、结果与未测项",
                 "剩余任务和首个具体操作", "用户限制、已有改动和排查结论")))
@@ -238,20 +240,20 @@ def context(event, text):
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
 
 
-def finish(message, note, link, tid, turn, cwd):
+def finish(message, note, link, tid, turn, cwd, marker=None):
     if TITLE not in (message or ""):
         return {}
     body = (message or "").rpartition(TITLE)[2].strip()
     body = body.split("[打开同目录的新对话](")[0].strip()
     try:
-        save(note, cwd, tid, turn, body, require_context=True)
+        saved = save(note, cwd, tid, turn, body, require_context=True, marker=marker)
     except FileExistsError:
         return {}
     except (ValueError, OSError, subprocess.SubprocessError):
-        return {"systemMessage": "交接摘要格式、目录或 Git 检查失败，未完成保存。请保留回复并手动核对。"}
+        return {"systemMessage": "交接摘要格式、标记、目录或 Git 检查失败，未完成保存。请保留回复并手动核对。"}
     notice = f"交接摘要已保存到 {note}"
-    if link not in (message or ""):
-        notice += "\n" + link
+    if "[打开同目录的新对话](" + link + ")" not in (message or ""):
+        notice += "\n" + saved["link"]
     return {"systemMessage": notice}
 
 
@@ -263,7 +265,7 @@ def automatic_prompt(tid, model, policy, ref=None, info=None):
                         "逐项核对 source_review 和 coverage，带上追加与纠正、已确认方案、失败及恢复、实际代码状态、"
                         "分环境验收缺口、适用 Skills、授权与永久禁令，"
                         f"核对实际目录和预算，{claim}在保存前执行 mission.py handoff，"
-                        "将返回的 marker、Skill 路径和 resume 要求写入下一步，保存时指定对应 --repo。"
+                        "下一步写明 Skill 路径和 resume 要求，保存时指定对应 --repo，脚本从登记自动填入原标记。"
                         "移交登记失败或预算不足立即停止，不得另行派发。")
     return (f"Pirten 自动交接已到阈值。用户已选择自动建聊范围 {policy}。本地来源 codex://threads/{tid}。"
             "现在暂停项目写入，先检查任务是否仍有已获授权的未完成步骤。已完成、用户要求停止、需用户决定或仍有并发写入时不要创建。"
@@ -315,6 +317,7 @@ def handle(ev, home, data, usage):
     tid = identify(ev, home, data)
     if not tid or not pirten_route(usage, ev.get("model")):
         return {}
+    ev = dict(ev, cwd=str(desktop_path(ev["cwd"])))
     name = ev["hook_event_name"]
     turn = ev["turn_id"]
     model = ev["model"]
@@ -458,6 +461,7 @@ def handle(ev, home, data, usage):
             requests, tokens = thresholds(home, model)
             due = recovery or s["n"] >= requests or s["tokens"] >= tokens
             policy = auto_scope(home, ev["cwd"])
+            stale = superseded(home)
             during = (during_request(db, home, ev, s, routes, schedule)
                       if name == "PostToolUse" and not due else 0)
             ref = s.get("follow")
@@ -483,6 +487,9 @@ def handle(ev, home, data, usage):
             matched = incoming or (s.get("user_model") == model and s.get("user_turn") == turn)
             if incoming:
                 s.update(incoming)
+            if (matched and policy != "off" and not recovery and name == "PostToolUse"
+                    and not s.get("auto_offered") and not stale):
+                confirm_progress(s, ev)
             eligible = (policy != "off" and not s.get("disable_auto") and not s.get("auto_offered")
                         and s.get("pause_turn") != turn
                         and (s.get("handoff_depth", 0) < 2 or (info and s.get("earned_seq")))
@@ -493,7 +500,7 @@ def handle(ev, home, data, usage):
                         and line not in (MANUAL, DISARM) and s.get("asked") != turn)
             link = (new_chat_from_thread(ev["cwd"], tid) if recovery
                     else new_chat(ev["cwd"], note))
-            if superseded(home):
+            if stale:
                 # Continue counting and honour cancellation while the host drains.
                 # A stale callback cannot offer a new dispatch or request another Stop.
                 s["stop_reason"] = "reload_required"
@@ -502,8 +509,11 @@ def handle(ev, home, data, usage):
                 result = {}
                 if s.get("reload_notice") != turn:
                     s["reload_notice"] = turn
-                    result["systemMessage"] = ("Pirten 插件已升级。请保存进度，停写后重载宿主，"
-                                               "用 doctor 核对自然事件。接续入口：" + new_chat_from_thread(ev["cwd"], tid))
+                    newer = superseding_version(home) or "更新版本"
+                    result["systemMessage"] = (f"Pirten 插件版本 {VERSION} 已被缓存版本 {newer} 替代。"
+                                               "请保存进度，停写后重载宿主，再用 relay.py doctor 核对自然事件。"
+                                               "旧回调只保留计数和取消操作，不再触发自动交接。接续入口："
+                                               + new_chat_from_thread(ev["cwd"], tid))
             elif name == "Stop":
                 if due:
                     s["stop_reason"] = "handoff_priority"
@@ -515,7 +525,9 @@ def handle(ev, home, data, usage):
                     s.pop("approval_turn", None)
                     result = {"decision": "block", "reason": automatic_prompt(tid, model, policy, ref, info)}
                 elif s.get("asked") == turn:
-                    result = finish(ev.get("last_assistant_message"), note, link, tid, turn, ev["cwd"])
+                    marker = (info["marker"] if info and info["reason"] == "handoff_pending"
+                              and s.get("follow_conflict") != turn else None)
+                    result = finish(ev.get("last_assistant_message"), note, link, tid, turn, ev["cwd"], marker)
                     if recovery and not result:
                         result["systemMessage"] = "旧会话异常，先核对实际进度。" + route_note(s) + link
                 elif recovery:
@@ -572,7 +584,8 @@ def handle(ev, home, data, usage):
                    or (info and info.get("reason") in ("completed", "paused", "stopped", "blocked")))):
                 pass  # Preserve the explicit cancellation confirmation.
             elif (due and not recovery and s.get("failed_turn") == turn
-                  and s.get("last_failure", {}).get("recovery") == "awaiting_success" and line != MANUAL):
+                  and s.get("last_failure", {}).get("recovery") == "awaiting_success" and line != MANUAL
+                  and (policy != "off" or s["last_failure"]["reason"] != "retry_budget")):
                 # Do not consume the one handoff opportunity before a genuine retry result.
                 result["systemMessage"] = "Pirten 正等待同轮成功请求，暂不交接。"
             elif (due or line == MANUAL) and s.get("asked") != turn and s.get("mute") != turn:
@@ -603,7 +616,7 @@ def handle(ev, home, data, usage):
 def main():
     try:
         ev = json.load(sys.stdin.buffer)
-        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
+        home = desktop_path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         data = plugin_data_path(home)
         usage = Path.home() / ".config" / "magpie" / "usage.jsonl"
         return handle(ev, home, data, usage)
