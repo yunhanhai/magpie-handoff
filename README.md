@@ -1,6 +1,154 @@
-# Pirten 会话交接 · Codex Desktop 试用版 0.3.0
+# Pirten 会话交接 · Codex Desktop 试用版 0.7.0
 
-用于 Windows 上经 Magpie 使用 Pirten 的本地桌面主会话。用量达到 **72 次模型请求尝试或最近一次输入 180,000 tokens** 时，在工具完成或下一条用户消息到来时提示模型整理进度。两项都是预警值，按用户描述的 100 次和 250K 上限留出余量，服务端的统计规则未经独立核实。
+用于 Windows 上经 Magpie 使用 Pirten 的本地桌面主会话。用量达到 **78 次模型请求尝试或最近一次输入 180,000 tokens** 时，在工具完成或下一条用户消息到来时提示模型整理进度。两项都是预警值，按用户描述的 100 次和 250K 上限留出余量，服务端的统计规则未经独立核实。
+
+## 0.7.0 使用边界
+
+六项 Hook 由宿主全局加载，其他模型也可能有 Python 启动开销。自动行为只接受 Codex Desktop、Magpie 和本地 providers.json 中唯一指向 https://free.pirten.com/v1 的 pirten 或 pirten-fix 路由。地址缺失、配置损坏、重名、切换到其他 API 时跳过，不写计数、不注入提示。检查基于本机配置，无法证明网关后续转发的实际目的地。独立 Skill 仍可按明确指令用于本地保存、核对和任务编排，不调整 API 或模型设置。
+
+在 App 项目根执行下列只读检查。首次输出可保存到项目外，等正常业务产生新事件后再对比。新进程的信任与旧会话的运行证据分别查看。
+
+~~~powershell
+$relay = "$HOME\.agents\skills\magpie-handoff\scripts\relay.py"
+$base = Join-Path $env:TEMP ("pirten-" + $env:CODEX_THREAD_ID + ".json")
+python -X utf8 -I -B $relay doctor | Set-Content -LiteralPath $base -Encoding utf8
+# 有新业务进展后再查。已知具体编排时可追加 --expect-mission 和对应 ID。
+python -X utf8 -I -B $relay doctor --baseline $base
+~~~
+
+看 health.growth、issues 和 actions。没有子代理或没有停止时，对应事件没有记录很正常。路由先到、匿名请求以及日志保留范围也会产生差额。只有相同会话的观测可以比较，路由增长不等于 Hook 恢复。budget 按最近四次在途输入变化、暂时失败及剩余任务估算准备空间。启用过程提醒的在途编排每轮最多收到一次提前整理提示，固定提醒和正式交接优先，阈值和授权不变。
+
+## 开发与测试的永久约束
+
+执行前先读 [项目规范](AGENTS.md) 和 [Skill 核心指令](plugins/pirten-handoff/skills/magpie-handoff/SKILL.md)。所有语言、模型、工具、脚本、子智能体和后台任务均禁止向真实模型发送固定回复、要求不用工具的空任务或无实质内容的探针。临时会话仍会产生服务端记录。禁止通过更换参数、入口或提示词规避。
+
+1. 在仓库根运行 `python -X utf8 -I -B scripts/verify.py`。先静态检查永久约束、脚本和示例，再运行全套离线单元与集成测试。测试使用临时目录、模拟事件、脱敏日志和本地协议数据。禁止连接供应商、回退到真实服务或为测试建聊。新增入口须审查其子进程和网络行为。
+2. 查安装问题用 CLI 帮助、版本、配置和只读 `status --host`。查交接问题用事件回放、摘要校验和本机数据库。前者只向 App Server 发初始化和 Hook 列表查询，不创建会话。失败时保留错误，不补发送请求。
+3. 确需在线端到端验证时，先确定授权内的真实任务、可核验的结果和可恢复的会话。按需使用工具，记录会话位置、结果和范围。禁止临时会话和形式化工具调用。条件不足就跳过，记录原因和未验证项，继续其他工作。测试结果不得替代正式验收。
+
+离线入口分离临时主页、Codex 目录和测试状态，审计器随受支持的 Python 子命令递归加载。系统临时目录在 Git 仓库内时，优先使用外置状态根下的临时目录，也可以预先指定仓库外的 TMPDIR。这是项目进程级防护，不能替代操作系统的网络隔离。
+
+## 逐项验收
+
+桌面编排使用 [Skill 中的逐行复核流程](plugins/pirten-handoff/skills/magpie-handoff/SKILL.md#执行与交接)。从当前会话认领轮次开始，用 reconcile 对照每一行用户输入。后续追加或改动自动进入 pending，需按用户原意归入已有或新增验收项。只持久化定位、指纹和人工核对的脱敏映射。最终交付必须再次核对当前 revision。coverage 分开显示缺项、未运行、失败和明确允许跳过的项。resolved 包含有依据的豁免，complete 只表示所有项均有通过证据。
+
+将脱敏后的需求逐项写进项目外的 UTF-8 文件，交给 `init` 或 `begin` 的 `--requirements-file`。每个非空行是一项独立要求。计划的每条 `acceptance` 对应一个可观察的结果。指定环境时在需求和验收项前加 `[production]`、`[isolated]`、`[test]` 或 `[review]`。脚本也识别“正式环境实测”等常见写法。没有指定环境的验收项可用任一适当证据。
+
+运行 `status --verbose` 核对 `requirement_list` 和 `task_list`。假设当前任务的第一项是回归测试，第二项是正式宿主实测，分别对应总需求的第 2、3 项。证据文件的结构如下，提交时填写实际检查结果。
+
+```json
+[
+  {"kind":"suite","value":"测试报告及结果","status":"passed","covers":[1],"requirements":[2],"scope":"test"},
+  {"kind":"host","value":"正式宿主可核对的事件及结果","status":"passed","covers":[2],"requirements":[3],"scope":"production"}
+]
+```
+
+- 两组编号均从 1 开始。已关联桌面来源的任务每条证据只对应一个验收项和至多一项原始要求，需分别写出实际观察和环境。单项可按既有规则省略编号。脱机旧编排保留原格式。
+- `coverage.missing_acceptance` 列出各任务还缺的最终验收项，`missing_requirements` 列出尚无最终证据的原始需求。每次完成都检查当前任务，最后一项还检查整个编排。漏项、环境不符或明确的部分完成结论会拒绝本次全通过提交，保留任务、进度和名额。先检查错误，取得证据后再提交。
+- 仅有新进展时用 `checkpoint`。它为停止复核提供一次进展依据，不能代替最终验收。确有阻塞时按实际情况登记 `failed` 或 `not_run`。修正原因后再按中断恢复规则处理。已封存的编排保持原状。
+- 脚本能检查编号和声明的环境，无法自动证明证据真实，也无法识别所有自然语言中的遗漏。规划和收尾时都要回看用户原话。验收范围变化后重新检查受影响的证据。
+
+## 维护、升级与恢复
+
+预览显示文件摘要及可能受影响的活动会话。升级器按最新轮次核对，发布前再查一次。有其他活动会话时拒绝切换。只有维护工作已经验证、保存和备份，且本轮可以结束并重载时，才在安装命令加 --maintenance-thread $env:CODEX_THREAD_ID。该参数不能豁免其他会话。它不保证热更新。保持稳定的 Hook 命令，按版本审阅整个分发包，不从已受信入口执行未经审阅的新版本。若旧会话显示版本落后或停滞，先保留进展，等受影响的工作停止写入后重载宿主，复核六项信任及自然产生的事件。不得为切换版本中断其他工作。
+
+任务关联确实丢失时，先在 App 项目根核实可信的当前轮次和在途任务，使用 mission.py relink，传原 --project、--id、--task、当前 --session 和 --turn。它不领用新名额、不恢复旧进展额度、不覆盖冲突。已有计数的首轮若最新模型 Hook 失败、后续路由领先，且同轮真实提交、任务、模型、进展和持续授权均可核验，也可按下文 recover 流程只预览，再在满足条件时登记一次。已有计数和事件保持不变。
+
+在唯一维护仓库根执行以下检查。初装仍走下文的本地市场。升级已有安装时先备份配置、安装版本和本机状态，确认没有其他正在运行的受影响会话。使用桌面版 codex.exe。版本目录只增不改，旧版本仍在磁盘也可能被已运行的宿主拒绝。新缓存可见后，在官方 /hooks 逐项核对六项的插件来源、实际路径、Python 命令和超时。审阅前不会获得信任。不要为升级结束其他会话或直接修改信任记录。
+
+~~~powershell
+python -X utf8 -I -B .\scripts\upgrade.py
+# 核对预览及回退材料后安装
+python -X utf8 -I -B .\scripts\upgrade.py --apply
+$exe = (Get-Process codex | Select-Object -First 1).Path
+& $exe --no-daemon --no-alt-screen --sandbox read-only
+# 从官方审阅界面逐项审阅，退出后在实际 App 项目根运行
+$relay = "$HOME\.agents\skills\magpie-handoff\scripts\relay.py"
+python -X utf8 -I -B $relay status --host $exe
+~~~
+
+升级脚本仅处理已安装的本地市场插件。预览和安装都会检查永久约束与自动化入口。新版本先核实文件清单并在缓存旁暂存，校验后一次重命名，同版内容不同或版本倒退均拒绝。再次预览应为 `unchanged`。核对独立 Skill 联接与分发源一致，再分别记录新宿主六项信任状态和真实任务自然产生的事件版本。隔离宿主实测，0.5.0 进程在升级前事件成功，0.6.0 出现后以及审阅完成后原进程均失败。新宿主六项可信且事件恢复。避免在有其他活动会话时升级。回退需在停止受影响的工作后把本次新增版本完整移出缓存，再用原版逐项审阅并核对事件。历史数据库原位保留，配置只恢复需要回退的项目，勿整体覆盖审阅记录。
+
+| 查询字段 | 判断方法 |
+| --- | --- |
+| cached_versions、installed_version、cli_version | 缓存版本、最高本地版本与所用脚本版本 |
+| host_ready、hooks、runtime_version | --host 启动独立只读探测，查询 hooks/list。每个事件记录实际脚本版本、时间和次数。空值表示无证据。旧版没有心跳，不能从配置推断已加载 |
+| user_submissions、identified_hook_requests、route_requests | 分别为新版观察到的提交事件、去重请求尝试和路由。App 接手不计作用户提交 |
+| during_count、next_during_request、stop_remaining、stop_blockers | 仅在指定请求的工具回调提示，错过不补发。停止复核必须有剩余预算 |
+| last_failure、logged_hook_failures、hooks.*.logged_failures | 请求失败和宿主执行失败分开。日志按会话和插件过滤，保留范围有限 |
+| intake、mission_detail、auto_blockers、handoff_state、source_thread、target_thread、takeover | 核对任务、未完项、自动交接门槛、实际派发和接手回执。auto_eligible 只是快照，创建前仍需独占登记 |
+
+### 排查路由报错但 Hook 没有失败事件
+
+在 App 项目根运行维护仓库的只读命令。将 `$repo` 设为仓库路径，以下示例适用于仓库位于项目的 `magpie-handoff` 子目录时。可选的 `--host` 和 `--thread` 沿用 `relay.py status` 的用途。这个命令独立于已审阅的插件目录，运行时无需更新插件。
+
+```powershell
+$repo = (Resolve-Path .\magpie-handoff).Path
+$diagnose = Join-Path $repo 'scripts\diagnose.py'
+$status = python -X utf8 -I -B $diagnose | ConvertFrom-Json
+$status | Select-Object runtime_version, logged_hook_failures, last_failure, route_health, during_sent, stop_blockers, auto_blockers | ConvertTo-Json -Depth 6
+```
+
+先查 `logged_hook_failures` 判断宿主执行脚本时是否报错，再查顶层 `last_failure` 判断模型失败事件是否已解除。Magpie 内部重试可能只在路由日志留下记录。即使 `route_gap` 已补到零，路由数和收到的带 ID 事件数仍可能不同。
+
+- `route_health.by_reason` 按原因计数。同为 502，`transient_eof` 表示连接提前结束，`permanent_certificate` 表示证书错误。后者需要排查证书。499 只表明客户端关闭连接，单凭状态码无法认定用户主动取消。
+- `route_health.last_failure` 只显示最近一条可见失败的序号、时间（若可用）、状态码与分类。`later_success_at` 是随后首次出现相同会话、供应商、模型及会话类型的成功路由序号。它无法证明同一请求、同一轮重试成功，也不会清除取消、额度或其他阻塞状态。
+- `scope=matching_counts` 表示最近 16 MiB 中可见的本会话路由数和错误数与状态快照一致。此时若有去重表，`routes_minus_identified` 显示路由数减去带 ID 的请求数。计数差不能直接用作失败次数。
+- `partial_or_changed` 表示两次读取的计数不一致，可能有新请求或日志已轮转。`no_rows` 和 `unavailable` 分别表示没有匹配记录和日志不可读。缺少记录时无法判断历史故障。
+
+### 临时失败与升级恢复
+
+0.6.0 对短暂超时、连接断开、EOF 和明确 502/503/504 等故障，每轮允许最多三次临时失败。只认去重后同轮、同模型的成功主请求，不在 Hook 中调用网络或主动重试。用户取消、明确额度、证书、鉴权、未知错误和过量失败不自动恢复。无事件时无法代宿主继续。超过预警优先交接，默认第 68 次后还预留 10 次到第 78 次，按本机 220k 压缩线，180k 提醒保留约 40k 输入空间。供应商实际额度需另核。第二次跨会话后继续自动派发还需关联任务及本轮新证据。
+
+升级前已启动、没有计数库或符合上文停滞条件的桌面首轮，可用 relay.py recover --host <桌面版程序> --transcript <当前记录> --repo <子目录> --id <编排> 只读检查。只适用于单次真实输入、已审阅、无错误路由、用户已开启当前持久范围、已有在途任务、进展及名额的会话。用 read_thread 核实当前要求和停止条件，确有未完工作、无其他写入且 due 为真才可追加一次 --offer。结果登记恢复轮次，已有计数保持不变，无库时只记已观察的路由，不写入 user_turn，不模拟 Hook，不增加授权。其后按 Skill 核验、移交和 dispatch。其他缺失事件、已结束会话或证据不足时只用旧链接核对。原链接可通过状态目录联接保留，实际 magpie-handoff 目录必须位于项目外，内部设置、计数与任务路径禁止重定向。
+
+### 普通多阶段任务
+
+在 bounded 模式下识别执行请求，自动记录会话、轮次、输入指纹和默认实施、验收阶段。原文仍由 App 保存。模型核对后用 mission.py begin --project <实际目录> --id <提示中的 work-ID> --session $env:CODEX_THREAD_ID --objective <目标> --requirements <脱敏需求> 一次建档并认领首项。按需提供 --tasks 细化计划。已有编排先核对，禁止重复创建。未关联时仅在有工具活动、有效请求且明确还有工作时最多复核一次。重复复核必须使用新验收证据。咨询和只读要求不自动纳入。模型仍负责判断任务、执行和验收。
+
+## 自动创建桌面新对话
+
+`user` 只识别继续消息。自动建聊有独立开关，默认关闭。在 App 项目根执行以下命令，按需选择一条设置。新设置替换旧范围，项目模式只绑定一个目录。
+
+```powershell
+$relay = "$HOME\.agents\skills\magpie-handoff\scripts\relay.py"
+python -X utf8 -I -B $relay config --auto-handoff project
+python -X utf8 -I -B $relay config --auto-handoff all
+python -X utf8 -I -B $relay config --auto-handoff off
+python -X utf8 -I -B $relay status
+```
+
+开启后，达到预警值且仍有工作时，桌面端模型按 Hook 指令保存进度并通过 App 创建同目录新对话。没有工具回调时，正常停止也有一次复核机会。已完成、暂停、需要用户决定或存在未结束的子代理时不建聊。插件依赖 Codex 运行 Hook 和模型实际调用工具。若供应商已拒绝请求，需从恢复链接续接。主动发送「取消 Pirten 自动交接」可排除当前来源会话。
+
+`status` 中 `auto_handoff` 显示当前目录的持久范围，`automatic` 只表示原一次性登记。`hook_requests` 为核对前计数库中的累计值，包含先前从日志补入的请求。`identified_hook_requests` 按请求 ID 和尝试序号单独统计可去重的 Hook 事件，不含无 ID 事件，旧库缺少去重表时省略。`route_gap` 为日志比计数库多出的请求数。差距持续增大时核对 Hooks 的加载、信任和运行状态。更换插件文件可能让正在运行的旧会话停止接收事件，更新后要用新加载的会话验证。
+
+`handoff_state` 依次区分未触发、已提示（`offered` 或 `offered_stop`）、已独占登记（`reserved`）、已收到目标 ID（`created`）。后两者禁止重发。用 `target_thread` 检查新对话，用摘要对应的 `.claimed` 核实是否接手。登记只防止遵循流程的重复发送，不代表宿主已成功建聊。
+
+运行中的会话可能仍引用启动时的插件版本。隔离验证发现，只改已审阅副本中的 `relay.py` 就能触发 `plugin contents changed; hook approval required`，影响提交、请求计数和停止事件。保留正在使用的安装副本，待相关任务结束后再安装新版本并审阅。不要向正在运行的插件目录同步开发文件。更新后分别核对原会话的事件增长和新会话的实际加载情况。
+
+`status` 的 `verified_requests` 取可读取的路由条数和带 ID 的独立请求数中较大者。旧版累计偏大时，保留原值便于排查。如果本机桌面日志可读，`logged_hook_failures` 显示日志保留范围内本插件在本会话的失败次数，有失败时附最后的事件名和时间。缺少日志时省略。零失败仍需结合真实事件增长核实。
+
+### App 接手首轮没有普通用户提交
+
+桌面端通过 `create_thread` 启动的首轮可能没有 `UserPromptSubmit`。0.4.2 使用真实轮次核对先到的路由记录，预警时校验桌面交接事件、源会话的 `created` 登记、模型、目标、摘要校验值和接手回执。校验通过后只适用当前有效的持久设置，`user_turn` 保持为空。接手事件不触发继续短指令，不继承一次性授权。其他 App 创建的会话没有匹配回执时仍走手动提示。
+
+旧版 0.4.1 运行期间可以用全局或项目中的 0.4.2 脚本检查真实接手首轮，无需替换运行中的插件。在 App 项目根执行以下只读命令。
+
+```powershell
+$relay = "$HOME\.agents\skills\magpie-handoff\scripts\relay.py"
+python -X utf8 -I -B $relay delegated --transcript "<当前会话记录的绝对路径>"
+```
+
+仅在旧版已对该首轮发出提醒、独立计数或输入长度确实达到预警、用户明确启用当前范围且仍有工作时，按项目 Skill 核对后给同一命令加 `--offer`。它只登记这次符合条件的提醒，保留原计数，不发送消息。仍须通过 `status`、保存校验和 `dispatch` 独占登记后才可创建一次新对话。没有实际预警、已取消、已有后续输入或首轮已结束时不能使用。
+
+## 旧会话的提交 Hook 失败
+
+重新加载后显示 `trusted` 只能确认新加载的配置。若旧会话中的 `UserPromptSubmit` 报错且计数停滞，可以在**仍在运行的来源会话**核对当前提交。工具位于仓库的 `scripts/recover_submit.py`，与已安装的插件分开，更新它不会覆盖运行中的 Hook。
+
+1. 先确认插件确实启用且当前版本的六项 Hook 均已审阅、可信。0.5.0 还需核对打包的任务脚本，安装副本必须与同版本源码匹配。用 App 的 `read_thread` 检查当前轮次原文、模型、目录、全部未处理消息与用户最新授权。已完成、已撤销、需要决定或有并发工作时停止。不得用此工具绕过插件停用或未信任状态。
+2. 在 App 项目根执行 `python -X utf8 -I -B "<仓库>/scripts/recover_submit.py" --transcript "<当前会话记录的绝对路径>" --turn "<当前轮次 ID>" --model "<当前模型>"`。默认只读，依赖本机 Codex Desktop 的会话记录、事件日志和消息索引。记录缺失、格式变化或检查不通过时停止，不更改计数库。
+3. 旧核查脚本的 --retry 已关闭，禁止重放用户输入。原宿主无法就地换版时，保留原始记录，先按本页的诊断和迁移步骤核对。
+
 
 ## 已经中断，只有旧会话链接
 
@@ -10,11 +158,109 @@
 
 这条路径需要当前 App 能读取旧会话。只有交接文件时，使用保存时生成的提示词，先只读检查，再按需登记接手。
 
+## 持续任务与多会话编排
+
+在准备持续处理的项目里，可以直接对启用了本 Skill 的 Codex 说“用 $magpie-handoff 记下这些需求，按依赖拆分，串行审查五轮。每轮都要有测试证据，遇到授权问题就暂停”。模型负责规划、执行和核对证据。`mission.py` 保存任务和进度、选择可执行项并检查接手资格。脚本不会自行建聊、发送消息或在会话结束后继续运行。创建新会话需要已有授权和可用的 App 工具。
+
+### 在空目录试跑
+
+在本仓库根目录的 Codex PowerShell 7 终端依次运行以下三段。示例使用同一个会话，演示直接认领和预留后绑定。目标是核实临时项目保持为空。示例不需要依赖文件，也不会打开链接。实际使用时把 `$project` 换成目标项目的绝对路径，按脱敏后的原始要求填写 `--requirements` 或传入已有的 UTF-8 文件 `--requirements-file`。
+
+```powershell
+if (-not $env:CODEX_THREAD_ID) { throw '请在 Codex 会话中执行，不要伪造会话 ID' }
+$mission = (Resolve-Path -LiteralPath '.\scripts\mission.py').Path
+$run = Join-Path ([IO.Path]::GetTempPath()) ("mission-" + [guid]::NewGuid().ToString('N'))
+$project = (New-Item -ItemType Directory -Path (Join-Path $run '空项目')).FullName
+$common = @('--project', $project, '--id', 'audit-demo')
+python -X utf8 -I -B $mission init @common --objective '验证两轮检查' `
+  --requirements '连续检查两次，项目内不能出现状态文件' --skill local-dev-flow `
+  --rounds 2 --max-sessions 3 --stop-condition '证据不足或需要用户决定时暂停'
+python -X utf8 -I -B $mission draft @common
+```
+
+`draft` 返回给规划会话的提示。核对规划会话生成的 JSON 数组后再交给 `plan`。这里直接使用两轮计划。`next` 只预览任务，`claim` 成功才开始工作。
+
+```powershell
+$plan = Join-Path $run 'plan.json'
+'[{"id":"check","title":"检查目录","acceptance":["目录为空"],"repeat":2}]' |
+  Set-Content -LiteralPath $plan -Encoding utf8
+python -X utf8 -I -B $mission plan @common --tasks $plan
+$next = python -X utf8 -I -B $mission next @common | ConvertFrom-Json
+if ($LASTEXITCODE -or $next.task.id -ne 'check@r1') { throw '请核对计划' }
+$owner = @('--task', $next.task.id, '--session', $env:CODEX_THREAD_ID)
+python -X utf8 -I -B $mission claim @common @owner
+if ($LASTEXITCODE) { throw '认领失败，请核对状态' }
+function Complete-EmptyDirectoryCheck {
+    $count = @(Get-ChildItem -LiteralPath $project -Force -ErrorAction Stop).Count
+    $result = if ($count -eq 0) { 'passed' } else { 'failed' }
+    $proof = Join-Path $run ($owner[1] + '.json')
+    ConvertTo-Json -Compress -AsArray -InputObject @{
+        kind = 'check'; value = "目录条目数为 $count"; status = $result
+    } | Set-Content -LiteralPath $proof -Encoding utf8 -ErrorAction Stop
+    $done = python -X utf8 -I -B $mission complete @common @owner `
+      --summary "检查目录，结果为 $result" --evidence-file $proof | ConvertFrom-Json
+    if ($LASTEXITCODE -or $done.task.status -ne 'completed') { throw '停止并复核证据' }
+    $done.mission_status
+}
+Complete-EmptyDirectoryCheck
+```
+
+第二轮演示预留。真实跨会话时，在 `reserve` 成功后把返回的 `prompt` 交给获准的目标会话，或由用户打开 `link` 核对后发送。绑定命令只在接手会话执行一次。下面在原会话执行相同的绑定流程，不能再用该链接重复接手。
+
+```powershell
+$ticket = Join-Path $run ([guid]::NewGuid().ToString('N') + '.txt')
+[guid]::NewGuid().ToString('N') | Set-Content -LiteralPath $ticket -Encoding utf8
+$offer = python -X utf8 -I -B $mission reserve @common --token-file $ticket --link | ConvertFrom-Json
+if ($LASTEXITCODE -or $offer.task.id -ne 'check@r2') { throw '预留失败，请核对状态' }
+$owner = @('--task', $offer.task.id, '--session', $env:CODEX_THREAD_ID)
+python -X utf8 -I -B $mission bind @common @owner --token-file $ticket
+if ($LASTEXITCODE) { throw '绑定失败，请勿继续' }
+Remove-Item -LiteralPath $ticket
+Complete-EmptyDirectoryCheck
+python -X utf8 -I -B $mission status @common --verbose
+```
+
+预期为 `status=completed`、`tasks.completed=2`、`tasks.active=0` 和 `session_count=2`。`status` 返回状态文件位置。示例的计划和空项目位于 `$run`，状态文件单独保存在项目外。试跑后只清理本次生成且不再需要的临时材料。
+
+### 规划、派发与中断恢复
+
+- `status` 的 `dispatch.next_task` 给出下一项建议，不能派发时查看 `dispatch.reason`。同一编排只允许一个预留或执行中的任务，即使其他任务没有依赖也会显示 `busy`。其他编排和会话的写入需另外核对。`--verbose` 包含需求、约束、任务结果与最近 20 个事件，只在本机核对。
+- `--rounds` 限制每项任务的 `repeat`，默认 1。五轮审查可以使用 `--rounds 5` 和 `"repeat":5`。如需最终复核等待第五轮，写 `"depends_on":["check@r5"]`。不写轮次时匹配同轮，最多到上游的最后一轮。计划还可指定 `risk` 和 `skills`。
+- `--max-sessions` 默认 10，计算成功的 `claim` 和 `bind` 次数，同一个会话再接一项也占一次。预留暂占名额，重排或重新入队不返还已经使用的次数。五轮加一次终验至少需要 6 次，另为中断恢复留出余量。预算耗尽时拒绝新派发，不会自动增加预算。
+- 每次预留在项目外单独生成一个仅本机可读的 UTF-8 文件，两端使用同一个 `--token-file`。核对文件来源，绑定成功或确认过期后清理。兼容 `--token` 模式时，目标会话需另行取得原值并通过 `$env:MISSION_TOKEN` 提供。不要分享凭据、原始状态文件或包含 `reservation` 的输出。链接仅预填，可能打开多个窗口，只有一次绑定能成功。
+- 异常退出先看 `status --verbose` 和实际会话。预留超过 15 分钟后在后续状态检查时回收。执行中断要确认旧会话停止写入，再由原会话用 `requeue --task <ID> --session $env:CODEX_THREAD_ID --reason <原因>` 重新入队。执行中或阻塞的任务会在 `history` 保留本次结果、已有证据和重新入队原因。其他会话接管执行中任务或达到 `--max-attempts`（默认 2）时需要人工复核和 `--force`，禁止盲目重试。
+- `complete` 只接受非空证据数组，每项都需要 `kind`、`value` 和 `status`。`failed` 或 `not_run` 导致 `blocked`。修正原因并复核后用 `requeue` 恢复，不能直接切到 `active`。`transition --status paused` 暂停，`transition --status active` 恢复暂停，`stopped` 和 `completed` 是终态。自定义停止条件由执行会话核对，脚本不判断自然语言证据是否属实。
+- 状态按目标项目绝对路径隔离，存放在 `magpie-handoff/missions/`。根目录优先采用环境变量 `AGENT_SKILL_STATE_DIR`，再读取配置文件的 `[shell_environment_policy.set]`，未设置时回退到 `CODEX_HOME` 或 `~/.codex`。所有接手会话需使用同一状态根和项目路径。计划文件、`draft --output` 和证据文件由调用方指定，建议保存在项目外。
+
+### 执行到一半需要换会话
+
+`reserve` 和 `bind` 用于尚未开始的任务。已经执行中的任务使用 `handoff` 和 `resume`，保留原任务、轮次及尝试次数。先核对当前使用的 `magpie-handoff` 目录确实包含 `scripts/mission.py`。本机可能同时存在用户级 Skill 与 `pirten-handoff:magpie-handoff`，不能仅凭显示名判断版本。
+
+1. 旧会话在可恢复的停点，从 **App 项目根目录** 运行 `handoff`。以下示例沿用上面的脚本、项目与编排变量，`$task` 填实际执行中的任务 ID。登记后旧会话停止项目写入，不能再提交完成结果。`dispatch.reason` 会显示 `handoff_pending`。
+
+```powershell
+$pending = python -X utf8 -I -B $mission handoff @common --task $task --session $env:CODEX_THREAD_ID | ConvertFrom-Json
+if ($LASTEXITCODE) { throw '移交登记失败，请核对当前任务和剩余次数' }
+$pending.marker
+$pending.skill
+```
+
+2. 将 `marker` 原样放入交接摘要的“下一步”一行，同时注明原任务、Skill 位置及接手后需运行 `resume`。目标是子仓库时，独立或自动保存使用 `relay.py save --repo <相对目录>`。手动模板仍由 Stop 保存，文件只覆盖 App 根时，接续命令还会核对移交登记里的子目录和 Git 状态。不要为同一任务额外预留或重复建聊。
+3. 新会话先核对现行规则、原始授权、脚本路径、工作区及旧会话停止写入的证据。在 App 根目录对指定文件执行只读 `relay.py check`，通过后用 `check --claim` 登记。将只读校验返回的 `sha256` 赋给 `$sha`，`$note` 为指定文件的绝对路径。重新设置 `$mission`、`$common` 和 `$task`，在 App 根目录执行下列命令。
+
+```powershell
+python -X utf8 -I -B $mission resume @common --task $task --session $env:CODEX_THREAD_ID `
+  --file $note --sha256 $sha
+if ($LASTEXITCODE) { throw '接续失败，保留现场并停止项目写入' }
+```
+
+接续会再次只读校验文件、回执、旧会话、目标目录和移交标记。成功后只扣一次接手名额，不增加失败次数。Git 指纹只包含分支、提交和状态，需要另行核对文件内容。旧会话意外中断、未登记移交或标记未写入时，先按上方中断恢复流程核实，不能自动使用 `--force`。任务记录和回执都不会授予建聊、发布或其他外部操作权限。
+
 ## Skill 的位置与安装
 
 仓库同时包含 Codex 插件和独立的 `magpie-handoff` Skill。只需要通过链接或摘要接手时，可单独使用 Skill。需要请求计数和阈值预警时，请安装插件并审阅 Hook。
 
-单独安装时，在仓库根目录运行以下 PowerShell 命令，把用户 Skill 目录联接到当前源码。若已有联接，请先核对它指向的源目录。若平时与 `local-dev-flow` 和 `ui-design-toolkit` 一起维护独立源码，请让联接指向统一源目录，并在发布前同步插件内的打包副本。
+单独安装时，在仓库根目录运行以下 PowerShell 命令，把用户 Skill 目录联接到当前源码。若已有联接，请先核对它指向的源目录。请让全局入口指向本仓库 plugins/pirten-handoff/skills/magpie-handoff。旧工作目录与根目录 skills 可用目录联接兼容，不再维护平行副本。仓库脚本 scripts/mission.py 直接加载打包的实现。
 
 ```powershell
 $skillSource = (Resolve-Path -LiteralPath './plugins/pirten-handoff/skills/magpie-handoff').Path
@@ -33,13 +279,13 @@ New-Item -ItemType Junction -Path $target -Target $skillSource | Out-Null
 python -X utf8 -B "$HOME/.codex/skills/.system/skill-creator/scripts/quick_validate.py" $skillSource
 ```
 
-## 先做一次手动测试
+## 初装与离线验收
 
 1. 确认 App 能调用 `python.exe`，需要 Python 3.9 或更新版本，仅使用标准库。本机测试时 Codex 自带程序版本为 `0.180.0-alpha.5.1`，Hooks 功能已开启。
-2. 在仓库根目录运行下方安装命令。已有相同版本的插件时，直接核对安装状态。
+2. 先运行上方离线检查，确认通过后在仓库根目录运行下方安装命令。已有相同版本的插件时，直接核对安装状态。
 3. 在 App 的 **Settings → Hooks** 或输入框的 **Review hooks** 中，逐项审阅本插件的六个 Hook 和执行脚本。确认与本地源码一致后再信任。更新脚本后可能需要重新审阅。不要同时为桌面端启用其他脚本中的自动交接逻辑。
-4. 在一个新的本地项目对话中选择 `pirten-fix/…` 或 `pirten/…` 模型，单独发送 `立即生成 Pirten 交接`。这会消耗一次或多次真实模型请求。
-5. 等当前回复结束。确认有五项必填摘要、（如适用）“已启用 Skills”行和写入成功提示，再打开答复中的新对话链接。核对工作目录、模型、权限和预填内容后手动发送。链接只预填文字，不能锁定模型。若链接未打开、摘要缺失或文件无法读取，可直接复制摘要到同项目的新对话。确认新对话能复述当前进度后再继续工作。
+4. 按上方命令查询 `status --host`，核对版本、来源、启用和信任状态。不要为测试新建对话或发送控制口令。
+5. 查看离线结果。`test_manual_roundtrip_and_no_overwrite` 回放提交与停止事件，检查摘要、进度及防覆盖。`test_new_chat_link_and_read_only_resume` 在本地解析链接和核对接手，不发送预填文本。后续真实工作如需交接，按 Skill 核实授权、目录、模型和未完任务。
 
 ### 本地安装命令
 
@@ -58,33 +304,135 @@ if ($LASTEXITCODE -ne 0) { throw '请检查本地市场路径' }
 & $codexExe plugin add 'pirten-handoff@handoff-local'
 ```
 
-如果插件列表没有刷新，待运行中的任务结束后重启 App，再到 Hooks 页面审阅。不要直接修改信任记录。
+如果插件列表没有刷新，待运行中的任务结束后重启 App，再到 Hooks 页面审阅。不要直接修改信任记录。同一版本更新插件内容也可能使六项 Hook 全部需要重新审阅。更新时先核对源码、测试和待安装文件，再集中同步一次，通过桌面端或 CLI 的 `/hooks` 逐项核实命令、来源及脚本。更新后检查六项都已启用且为 `trusted`。只在状态目录切换继续模式，无需改动插件内容。
 
-## 三条可单独发送的消息
+## 真实任务中可单独发送的三条控制消息
 
 | 完整消息 | 效果 |
 | --- | --- |
-| `立即生成 Pirten 交接` | 跳过阈值，提示模型按五项必填格式生成手动交接，可附“已启用 Skills”行，并清除待用的自动授权 |
+| `立即生成 Pirten 交接` | 跳过阈值，提示模型按五项必填格式生成手动交接，应附“阶段进展”和“近期关键操作”两行，可附“已启用 Skills”行，并清除待用的自动授权 |
 | `允许 Pirten 在本会话自动新建对话并发送一次交接摘要` | 试验功能。达到阈值后提示模型先核实授权，再尝试使用 App 的 `create_thread` 创建一次同项目、同目录、同模型的本地新对话并发送摘要 |
 | `取消 Pirten 自动交接` | 撤销尚未使用的自动授权，不会撤回已发送的内容 |
 
-自动模式依赖模型、工具可用性和用户的明确授权。条件不符时提示模型回到手动方式。插件在发出自动提示时消耗授权，不能监督工具实际调用次数，无法保证创建成功、权限完全相同或一定只建一次。新会话不会继承自动授权。若创建结果不明，请先检查侧边栏，避免两边同时修改同一份文件。**建议先使用手动模式。**
+表格中的一次性登记在发出提示时消耗，不继承到下一会话。持久范围单独生效。若创建结果不明，请先检查侧边栏，避免两边同时修改同一份文件。
+
+如果在同一条消息里既说明任务又明确授权，可点名 `$magpie-handoff` 让助手核对当前用户原话并登记一次。Hook 只自动识别表格中的完整消息。登记时检查本会话最近一轮及模型，触发时仍需核对原文、撤销情况和未完成工作。已开启项目或全局自动交接时，无需再登记一次性授权。自动交接发送经过核验的交接提示，不会自动发送“继续”，也不会按每轮随机 1–3 次发送消息。
+
+## 继续提醒开关
+
+Hook 不能替供应商发送一条用户消息，也不能绕过供应商的会话上限。它可以在收到真实用户消息时追加上下文，或在模型正常停止后显示提醒。默认是 `off`。可在项目根目录用以下命令设置持久模式，配置写入状态目录的 `magpie-handoff/settings.json`。
+
+```powershell
+$relay = "$HOME/.agents/skills/magpie-handoff/scripts/relay.py"
+python -X utf8 -I -B $relay config --continue-mode off     # 关闭
+python -X utf8 -I -B $relay config --continue-mode user    # 用户发送“请继续”时追加指令
+python -X utf8 -I -B $relay config --continue-mode normal  # 正常结束后提醒用户发送“请继续”
+python -X utf8 -I -B $relay config --continue-mode both    # 同时启用
+```
+
+`user` 模式支持完整的“继续”“请继续下去”“请进行深度思考后继续下一步”“请完美的继续下去”等短指令，前后可附一个 `codex://threads/<旧会话ID>` 链接。附链接时提醒模型用 `read_thread` 核对旧进度。提问、引用或含其他限制的长消息由模型按原文理解，避免误加继续指令。匹配后 Hook 返回一条提示和模型上下文，不会再发送用户消息。提示的显示位置取决于宿主。
+
+### 多次过程提醒与停止复核
+
+0.5.0 支持指定多个提醒时点。过程提示默认关闭，`--continue-during all` 覆盖本机所有受支持的目录，`project` 只绑定当前目录，`off` 关闭当前生效的设置。旧版单目录设置仍然有效。这个开关与短指令识别、停止复核、自动交接相互独立。只写配置不会升级正在运行的旧版 Hook。
+
+在 App 根目录运行以下示例可为所有受支持目录开启三次过程提醒和每轮最多三次复核。保留已有的自动交接范围。需要自动建聊时按上文单独设置。
+
+```powershell
+python -X utf8 -I -B $relay config --continue-mode both --continue-on-stop bounded --stop-limit 3 --continue-during all --during-requests 28 48 68
+python -X utf8 -I -B $relay status
+```
+
+提醒时点须为 1 至 5 个严格递增的正整数。未设置时沿用第 28 次。计数取路由总数和带 ID 的主会话请求数中较大者。每个时点仅触发一次，跨轮不重置。仅在计数恰好匹配且有符合条件的 `PostToolUse` 时追加上下文。错过不补发。计划模式、本轮取消或失败、活跃子代理、已到交接预警时跳过。接手首轮还需核对来源和回执。
+
+用 `relay.py status` 查看 `during_requests`、`during_sent`、`last_during_request`、`mission`、`stop_passes`、`stop_limit` 和 `stop_reason`。触发记录仅表示 Hook 生成了提示，不能替代服务端要求的真人交互。自动复核会增加模型请求。脚本不会后台常驻或在用户退出后重启会话。
+
+| 模式 | 正常停止后 |
+|---|---|
+| `off`（默认） | 不自动复核 |
+| `once` | 明确的继续短指令最多复核一次 |
+| `bounded` | 明确继续短指令或已识别的普通执行任务，未关联编排时最多复核一次。普通任务还要有工具活动、主请求和明确未完的工作。已关联任务每次都需要新证据。每轮上限可设 1 至 5，默认 3 |
+
+在 App 根执行编排命令，子仓库用 `--project` 指定。启用 `normal` 或 `both` 配合 `bounded` 后，`claim`、`bind`、`resume`、`checkpoint` 和 `complete` 会核对当前会话的计数库。返回 `follow=linked` 表示本轮已关联。关联失败不会回滚已完成的任务操作，不要盲目重试。多个编排争用同一轮时停止自动复核。
+
+长任务出现已验证的中间成果后，可按下例登记。沿用编排示例中的变量，`$evidence` 指向本次真实证据的 UTF-8 JSON 文件。全部验收完成后仍须用 `complete`。每次提交后主动核对下一项，不必等到停止事件。
+
+```powershell
+python -X utf8 -I -B $mission checkpoint @common --task $task --session $env:CODEX_THREAD_ID --next-step '核对剩余验收项' --evidence-file $evidence
+python -X utf8 -I -B $mission status @common --verbose
+```
+
+重复证据不能推进同一任务。失败或未测会阻塞编排。复核按最新进度消费一次，进入下一次复核还需新的主会话请求。只有本会话持有的活动任务，或本会话验收后仍有可派发项，才会继续。最后一个接手名额可用于完成已认领的任务，不能再派发或移交。需要决定时执行 `transition --status paused`。任务完成、暂停、失去所有权、无新进展或达到限制时停止。自然语言停止条件和证据真实性仍由执行者核对。
+
+到达交接预警时优先核对自动交接范围。已关联的在途任务必须先登记 `handoff`，并把标记写在摘要“下一步”，按目标使用 `--repo`。发送登记会复核目录、标记及剩余名额。接手后仍须 `check --claim` 和 `resume`。下一项尚未认领时，先核实认领和移交各自所需的名额。
+
+### 切回一次复核或关闭
+
+默认关闭。仅在 `normal` 或 `both` 模式下，另行开启 `continue_on_stop` 且本轮由明确的继续短指令启动，才会在正常停止时请求 Codex 再检查一次。通过 [Codex Stop Hook](https://learn.chatgpt.com/docs/hooks) 的 `decision: block` 在同一轮追加自动提示，不创建新会话。这会增加模型请求，不代表真人互动或新授权。计划模式、已报告失败或取消、本轮已复核、仍有活跃子代理、达到交接阈值时均不追加。普通提问不触发。`user` 和 `off` 始终不追加。
+
+```powershell
+python -X utf8 -I -B $relay config --continue-mode both --continue-on-stop once
+python -X utf8 -I -B $relay config --continue-mode user --continue-on-stop off
+```
+
+将来面板可分别编辑 `continue_mode` 和 `continue_on_stop`。同一份设置可选填 `thresholds`，按已支持的两条路由分别设置预警值。例如 `{"continue_mode":"user","thresholds":{"pirten":{"requests":78},"pirten-fix":{"requests":78,"tokens":180000}}}`。未指定的值沿用默认，环境变量 `PIRTEN_HANDOFF_REQUESTS` 和 `PIRTEN_HANDOFF_TOKENS` 优先。计数仍按会话合并，切换路由不重置。
+
+### 上限中断后的恢复
+
+在原 App 项目根目录查询同项目已登记的旧会话。命令只读，不发送消息。已达到预警值或有明确的上限错误时，返回的 `recovery_link` 会预填读取旧会话的提示，无需旧会话再发起模型请求。
+
+```powershell
+python -X utf8 -I -B $relay status --thread "<旧会话ID>"
+```
+
+若失败事件包含供应商的 100 次上限提示，Hook 会尝试直接返回恢复链接。上限附近的 HTTP 400 也会提供恢复提示，只有明确的上限错误才标为 `hard_stop`。旧的临时错误不会单独触发上限判断。App 未派发失败事件时可用上方命令回读路由日志。新对话必须重新读取旧会话并核对实际进度，不能假设被拒绝的最后一条回复已经完成。
+
+### 为什么提示数和 API 数不一样
+
+“约 78 次”表示触发提醒时的本地估计。Hook 在用户提交、工具完成、停止和只读查询时核对同会话路由日志。同一轮内先从日志补入的请求会抵扣后到的 Hook 事件，再取两边累计值的较大值。下一轮保留上一轮已核对的总数。旧版已累计的偏差不会被自动改写。`route_requests` 表示可核对的路由条数，`successful_requests` 要求本地和已记录的上游响应均为 200，`errors` 为其余记录。`upstream_200` 单列当前日志明确记录的上游 200 条数，例如本地 499、上游 200 会同时计入本地错误和上游 200。日志缺失、截断或延迟会使这些数与 Hook 计数不同，均不能代替供应商账单。
+
+## 交接保存位置与状态查询
+
+手动、独立和自动交接共用 `<状态目录>/magpie-handoff/projects/<项目名-路径摘要>/<会话 ID>/`。保存的文件有 `*.md`、`*.claimed` 和启用 Hook 后的 `counts.db`。项目名相同时用路径摘要区分。按以下顺序选择状态目录。
+
+1. 如果已为 `local-dev-flow` 设置 `AGENT_SKILL_STATE_DIR`，复用该绝对路径。配置的目录不可用时报告失败，不往项目根目录写入。
+2. 若进程未继承该变量，脚本会读取 `CODEX_HOME/config.toml` 的 `[shell_environment_policy.set]` 中的 `AGENT_SKILL_STATE_DIR`。仍未配置时使用 `CODEX_HOME`，其默认值为 `~/.codex`。Windows 上也能将默认位置的 `magpie-handoff/projects` 设为指向现有状态目录中同名子目录的目录联接。
+
+升级时保留原路径。存在旧版 `$PLUGIN_DATA/<会话 ID>/counts.db` 且新位置没有计数库的会话会继续使用旧库，以免拆分计数或丢失撤销记录。新摘要按新规则归类。不要移动仍在使用的数据库，或分开移动摘要和接手记录。插件不会自动清除旧文件。
+
+从 App 项目根运行下列只读命令，核对本会话的实际路径、请求数、最近输入长度、子代理、授权状态、当前目录的摘要数、最近修改时间及接手记录。时间来自文件系统，接手时仍要指定文件并执行 `check`。
+
+```powershell
+python -X utf8 -I -B "$HOME/.agents/skills/magpie-handoff/scripts/relay.py" status
+```
+
+长任务可以用 `save` 单独保存阶段摘要，交接摘要必须包含“阶段进展”和“近期关键操作”两行，阶段性保存可继续使用独立的宽松摘要。只保留必要结果，避免复制完整工具日志。阶段保存不会创建新会话，也不会消耗自动授权。
 
 ## 适用范围与限制
 
-- 检查会话记录中的桌面来源、主会话、工作目录、Magpie 供应商和事件中的模型前缀。该检查依赖本机别名约定，若将相同别名改指其他站点，需要同步更改筛选规则。使用其他模型时不会注入提示或存储计数。共享 Codex 配置的 CLI 及其他模型仍可能有运行 Python 做筛选的开销。无需改动 AGENTS.md、Magpie、Claude Code 或其他交接脚本。
-- `PostModelRequest` 按每次请求尝试计数。相同请求 ID 和尝试序号只计一次，不同重试分别计算。缺少请求 ID 时仍计数，无法去重。每次提交消息时，从本机 Magpie 的 `~/.config/magpie/usage.jsonl` 末尾最多读取 16 MiB，筛选同会话、指定别名、`free.pirten.com` 和 `/v1/responses` 的记录。日志计数和 Hook 计数取较大值。缺失事件、重试、路由变化和日志截断均可能造成偏差。
+- 检查会话记录中的桌面来源、主会话、工作目录、Magpie 供应商和事件中的模型前缀。同时核实本机 Magpie 配置中的 Responses 地址，别名改指其他站点时跳过。使用其他模型时不会注入提示或存储计数。共享 Codex 配置的 CLI 及其他模型仍可能有运行 Python 做筛选的开销。无需改动 AGENTS.md、Magpie、Claude Code 或其他交接脚本。
+- `PostModelRequest` 按每次请求尝试计数。相同请求 ID 和尝试序号只计一次，不同重试分别计算。缺少请求 ID 时仍计数，无法去重。每次核对时从本机 Magpie 的 `~/.config/magpie/usage.jsonl` 末尾最多读取 16 MiB，筛选同会话、指定别名、`free.pirten.com` 和 `/v1/responses` 的记录。
 - 子代理与主线程可共享会话 ID。`SubagentStart` 和 `SubagentStop` 记录开始与停止，插件把可识别的子代理请求纳入总数并单独列出。输入长度只看主线程最近的 `input_tokens`，补计时从主线程记录末尾最多读取 1 MiB。不会把共享日志最后一行当作主线程输入。缺少线程标识、记录或模型前缀时，子代理可能漏计。一次汇总答复可能涉及多次请求，插件无法确认供应商的额度算法。
-- 当提醒触发且仍有子代理未报告停止时，本次只给手动入口，消耗已登记的一次授权。先核实写入状态，再让新对话接手。由 App 创建的本地独立对话可再次预警，需单独授权自动交接。
-- `PostToolUse` 和 `UserPromptSubmit` 可向模型追加交接提示。同一轮最多提示一次。若最后一次请求才越线且之后没有工具调用，`Stop` 只给出提醒。大段输出、网络失败和服务器提前拒绝均可能导致来不及交接，插件无法硬性拦截请求或在 HTTP 400 后恢复未写入的进度。
-- 手动模式依赖模型在最后答复中生成约定标题、五项完整摘要，以及按需附加的“已启用 Skills”行。`Stop` 只写入符合格式且正文不超过 12,000 字符的摘要。每轮独立保存，已有文件不覆盖。项目根目录的 `HANDOFF.md` 保持原样。自动模式要求模型先调用 `relay.py save` 保存到 `$CODEX_HOME/magpie-handoff/`，用 `check` 校验后再发送带文件路径和 SHA256 的提示词。读写接手前用 `check --claim` 登记，只读验收不登记。
-- 计数库与手动模式的摘要保存在 `$PLUGIN_DATA/<会话 ID>/`，本机默认目录为 `~/.codex/plugins/data/pirten-handoff-handoff-local/`。摘要为本地明文，可能包含项目细节。链接含本地路径，分享前请检查。脚本不自行联网，发送给模型的内容仍会通过当前供应商处理。
+- 当提醒触发且仍有子代理未报告停止时，本次只给手动入口，消耗已登记的一次授权。先核实写入状态，再让新对话接手。新会话按自己的项目目录核对持久设置，不继承一次性授权。
+- `PostToolUse` 和 `UserPromptSubmit` 可向模型追加交接提示。同一轮最多提示一次。若最后一次请求才越线且之后没有工具调用，启用持久自动交接并符合条件时，`Stop` 会要求模型复核一次是否还有未完成的工作。手动模式只提醒。大段输出、网络失败和服务器提前拒绝均可能导致来不及交接，插件无法硬性拦截请求或在 HTTP 400 后恢复未写入的进度。
+- 手动模式依赖模型在最后答复中生成约定标题、五项完整摘要、阶段进展、近期关键操作和适用的可选字段。`Stop` 只写入符合格式且正文不超过 12,000 字符的摘要。每轮独立保存，已有文件不覆盖。项目根目录的 `HANDOFF.md` 保持原样。自动模式要求模型先调用 `relay.py save` 保存，用 `check` 校验后再发送带文件路径和 SHA256 的提示词。读写接手前用 `check --claim` 登记，只读验收不登记。
+- 摘要为本地明文，可能包含项目细节。请使用仅本人可访问的状态目录。链接含本地路径，分享前请检查。脚本不自行联网，发送给模型的内容仍会通过当前供应商处理。
 - 可在插件列表中停用或卸载。使用命令行卸载时，沿用上面的 `$codexExe`，运行 `& $codexExe plugin remove 'pirten-handoff@handoff-local'`。确认市场没有其他插件在用后，可运行 `& $codexExe plugin marketplace remove handoff-local`。卸载前保留所需摘要，勿删除其他插件数据。
 
 ## 已验证的范围
 
-在市场根目录运行 `python -X utf8 -I -B -m unittest discover -s tests -v`。27 项测试覆盖来源筛选、阈值、重复事件、日志补计、链接、文件保护、接手冲突、自动提示、撤销、主线程与子代理输入隔离、续接后的再次预警等。
+0.6.0 在正式环境中完成了一次同项目、同模型的接手。升级前的来源轮次没有 Hook 计数库，实际达到预警后走 `recover --offer`，完成独占派发、App 建聊、来源登记、摘要核验、接手和在途任务恢复。目标会话显示 `takeover=verified`、`follow=linked`，模型与工具事件持续增加，且在第 28、48 次请求分别触发了过程提醒。接手首轮没有普通用户提交。两条 502 EOF 路由之后出现成功路由，未观察到对应的 Hook 失败事件。
 
-在隔离的临时 CODEX_HOME 中，使用 App 自带的插件管理器及 App Server，通过标准输入输出模拟桌面客户端，模型响应来自本机 HTTP 测试服务。验证了安装、六个 Hook 的识别与信任状态、182,000 tokens 触发、工具完成后提醒、手动触发、按轮次保存、链接解码与回读、一次性自动提示和其他模型排除。子代理归属另用测试事件回放。真实 App 的独立新对话曾完成只读续接验收。尚未验证正式环境下临界值触发后自动建聊、发送、接手的完整流程，也未确认供应商上限。
+隔离桌面宿主使用本机响应验证了第 28、48、68 次提醒和未完成工作达到预警后的 `offered`。另一次快速工具调用实验在末条回复已完成时停在 `idle`，未满足该实验原先要求的 `offered` 断言。随后用回归测试固定工具先返回的顺序，确认已完成时正常结束，仍有工作时仅触发一次 `offered_stop`。停止复核有新证据时连续触发 3 次，无新增进展时只触发 1 次。正式来源使用升级恢复入口，尚未在一个全程运行新版的正式来源上验证自然预警直至接手的全部步骤。临时失败后解除 Hook 阻塞、取消、预算和并发边界由回归测试覆盖。
+
+0.5.0 已用 Codex Desktop 自带的 App Server 和本机测试响应验证同一轮的 Stop 行为。每次提供新阶段证据时，初始请求后发生 3 次自动复核，第四次停止事件正常结束。仅有明确继续指令、没有新增任务进度时，复核 1 次后结束。两组都在同一轮内完成。该测试使用隔离的本地响应，不验证供应商计费、真人交互或线上请求上限。
+
+升级前保留旧安装备份和配置。安装器可能清理仍被原会话引用的插件目录。若升级窗口内出现 Hook 失败，先用 `status` 核对 `logged_hook_failures`、`identified_hook_requests` 和 `route_gap`，再用新加载的宿主检查六项 Hook 的版本、来源和信任状态。路由计数可以补齐请求总数，不能还原丢失的事件。不要重放用户输入。
+
+在已审阅的 0.4.1 隔离副本上，使用桌面程序自带的 App Server 和本机测试响应，确认“请继续”附加一次上下文，包含该短语的提问没有附加，两次各产生一次请求。另一次本机测试中，工具完成后注入了一次自动预警，状态为 `offered`。真实桌面环境已验证旧会话补处理后创建一次新对话、回写目标和接手回执。0.4.2 已用实际记录只读核对接手首轮，接手后再次自动预警及防重走隔离回归测试。
+
+在市场根目录运行 `python -X utf8 -I -B scripts/verify.py`，由该入口执行 unittest discover。测试覆盖来源筛选、阈值、重复事件、日志补计、链接、文件保护、接手冲突、分项目存储、旧库衔接、阶段摘要、状态查询、按轮次授权、撤销、主线程与子代理输入隔离、续接后的再次预警，以及任务编排的重复轮次、依赖循环、原子预留、会话绑定、阻塞恢复和规划提示。
+
+在隔离的临时 CODEX_HOME 中，使用 App 自带的插件管理器及 App Server，通过标准输入输出模拟桌面客户端，模型响应来自本机 HTTP 测试服务。验证了安装、六个 Hook 的识别与信任状态、182,000 tokens 触发、工具完成后提醒、手动触发、按轮次保存、链接解码与回读、一次性自动提示和其他模型排除。子代理归属另用测试事件回放。真实 App 的独立新对话曾完成只读续接验收。供应商上限尚未独立确认。
 
 [官方子代理说明](https://learn.chatgpt.com/docs/agent-configuration/subagents) · [官方 Hook 事件与审阅说明](https://learn.chatgpt.com/docs/hooks) · [桌面端深层链接参数](https://developers.openai.com/codex/app/commands/#deep-links) · [手动安装插件与生命周期 Hook](https://developers.openai.com/plugins/build/plugins/#bundled-mcp-servers-and-lifecycle-hooks)
