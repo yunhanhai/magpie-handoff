@@ -510,7 +510,9 @@ def reconcile(args):
     with _lock(path):
         state = _read(path)
         task = _find(state, args.task)
-        if (state["status"] != "active" or task["status"] != "in_progress"
+        parked = ("coordination" in state and task["id"] == "lead" and task["status"] == "waiting"
+                  and any(t["status"] == "reserved" for t in state["tasks"]))
+        if (state["status"] != "active" or (task["status"] != "in_progress" and not parked)
                 or task["owner_session"] != args.session or task.get("pending_handoff")):
             raise ValueError("只允许正在执行的任务持有者复核来源")
         enrolled = args.session in state.get("sources", {})
@@ -529,6 +531,11 @@ def reconcile(args):
         if not isinstance(data, dict) or data.get("revision") != review["revision"] or review["removed"]:
             raise ValueError("原始输入或计划已变化，请重新核对来源")
         previous = len(_requirements(state))
+        if parked:
+            if not review["pending"]:
+                raise ValueError("暂无新输入，不能借复核撤销派发")
+            withdrawn, assignment = coord.withdraw_pending(state, task)
+            _event(state, "assignment_withdrawn", task=withdrawn, session=args.session, assignment=assignment)
         covered = set(range(1, previous+1)) - set(_coverage(state)["missing_requirements"])
         new_tasks = {}
         coordinated = "coordination" in state
@@ -966,7 +973,7 @@ def status(args):
         if "coordination" in state:
             info = coord.details(state, _next_task(state), result["source_review"])
             info["expired"] = any(_reservation_expired(t) for t in state["tasks"] if t["status"] == "reserved")
-            if info["expired"] and info["phase"] == "execution":
+            if info["expired"] and info["next_action"] == "bind":
                 info["next_action"] = "inspect"
             result["coordination"] = info
         result["source_map"] = state.get("source_map", {})
@@ -1621,6 +1628,12 @@ def complete(args):
             state["status"] = "blocked"
             _event(state, "blocked", task=args.task, session=args.session)
         elif worker:
+            # Keep the reviewed rows verifiable, but do not import unrelated later
+            # turns from a worker that has returned control to its lead.
+            if args.session in state.get("sources", {}):
+                reviewed = state.get("source_map", {})
+                state["sources"][args.session]["closed"] = sorted({
+                    key.split("/")[1] for key in reviewed if key.startswith(args.session + "/")})
             task["status"] = "submitted"
             task["submitted_git"] = _relay().snapshot(args.project)
             _event(state, "submitted", task=args.task, session=args.session)

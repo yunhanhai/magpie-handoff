@@ -355,6 +355,69 @@ class Coordinated(unittest.TestCase):
         self.f.session = self.lead
         self.publish(False)
 
+    def enroll_lead(self):
+        db = self.history()
+        self.add_input(db, "原始任务要求")
+        self.start()
+        self.classify("lead", [1])
+        self.publish()
+        return db
+
+    def add_input(self, db, value):
+        db.execute("INSERT INTO thread_items VALUES(?,?,'userMessage',?,?,?)",
+                   (self.f.session, self.f.turn, str(uuid4()), json.dumps(dict(content=[dict(text=value)])),
+                    db.total_changes+2))
+        db.commit()
+
+    def classify(self, task, ids, additions=None, ok=True):
+        review = self.status()["source_review"]
+        line, = review["pending"]
+        data = dict(revision=review["revision"], items={line["key"]: dict(requirements=ids)},
+                    append=additions or [])
+        file = self.f.home / "classify.json"
+        file.write_text(json.dumps(data), encoding="utf8")
+        self.run_task("reconcile", "--task", task, "--review-file", str(file), ok=ok)
+
+    def test_reservation_change_atomically_revokes_only_an_unbound_assignment(self):
+        db = self.enroll_lead()
+        self.assign()
+        self.add_input(db, "派发后补充要求")
+        before = self.info()
+        self.assertEqual("lead_reconcile", before["next_action"])
+        self.classify("lead", [2], ok=False)
+        self.assertEqual(before, self.info())
+        self.classify("lead", [2], [dict(task="build", text="[test] 补充检查报告")])
+        self.assertEqual("dispatch", self.info()["phase"])
+        self.f.session = str(uuid4())
+        self.bind(ok=False)
+        self.f.session = self.lead
+        self.assertEqual([1, 2], self.status()["task_list"][1]["requirements"])
+        self.worker()
+        self.assertEqual(2, self.status()["session_count"])
+        self.f.session = self.lead
+        self.add_input(db, "绑定之后的需求只由执行方处理")
+        self.classify("lead", [1], ok=False)
+        self.assertEqual("execution", self.info()["phase"])
+
+    def test_returned_worker_freezes_its_sources_but_preserves_lead_updates(self):
+        db = self.enroll_lead()
+        self.assign()
+        self.f.session = str(uuid4())
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'inProgress',1)", (self.f.session, self.f.turn))
+        self.add_input(db, "执行会话核对要求")
+        self.bind()
+        self.classify("build", [1])
+        self.submit("build", proof("执行端重新比对输出字段"))
+        self.add_input(db, "已经交还后的其他话题")
+        self.assertFalse(self.status()["source_review"]["pending"])
+        self.f.session = self.lead
+        self.add_input(db, "主会话再次更正")
+        self.assertEqual(1, len(self.status()["source_review"]["pending"]))
+        self.verdict(ok=False)
+        db.execute("DELETE FROM thread_items WHERE thread_id<>?", (self.lead,))
+        db.commit()
+        self.assertTrue(self.status()["source_review"]["removed"])
+
     def test_parked_lead_alert_waits_for_review_and_worker_needs_new_checkpoint(self):
         f = self.f
         f.relay("config", "--continue-on-stop", "off", "--auto-handoff", "all")

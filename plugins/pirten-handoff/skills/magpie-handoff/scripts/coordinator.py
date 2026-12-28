@@ -80,6 +80,10 @@ def details(state, next_task, review=None):
               "review": "review", "final": "verify", "blocked": "inspect"}.get(stage)
     if transferring:
         action = "resume" if stage not in ("paused", "stopped", "blocked") else None
+    elif review and review.get("removed"):
+        action = "inspect" if stage not in ("paused", "stopped", "completed") else None
+    elif review and review.get("pending") and stage == "execution" and current and current["status"] == "reserved":
+        action = "lead_reconcile"
     elif current and current["status"] == "reserved" and stage == "execution":
         action = "bind"
     elif review and (review.get("pending") or review.get("unmapped") or review.get("removed")):
@@ -186,6 +190,18 @@ def reset_attempt(state, task, reason):
     task.pop("submitted_git", None)
     task.update(status="pending", feedback=reason, owner_session=None, result=None,
                 started_at=None, completed_at=None, reserved_at=None, reservation=None)
+
+
+def withdraw_pending(state, lead):
+    """Withdraw only the unbound grant in the transaction that reconciles new input."""
+    reserved = [t for t in state["tasks"][1:] if t["status"] == "reserved"]
+    if len(reserved) != 1 or lead["status"] != "waiting":
+        raise ValueError("执行会话已绑定或预留失效，请刷新状态")
+    task = reserved[0]
+    assignment = task["assignment"]["id"]
+    reset_attempt(state, task, "新输入已改变原派发依据，请按最新要求核对")
+    lead["status"] = "in_progress"
+    return task["id"], assignment
 
 
 def return_work(state, task, reason):
