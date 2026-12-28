@@ -61,14 +61,16 @@ def budget_advice(state, requests, tokens, outstanding=1):
     """Estimate room for a checkpoint, without changing a threshold or granting a dispatch."""
     samples = state.get("input_window", [])
     increases = [max(0, b-a) for a, b in zip(samples, samples[1:])]
-    growth = sum(increases) // max(1, len(increases))
+    # A large tool response can consume more room than the preceding small requests.
+    growth = max(sum(increases) // max(1, len(increases)), increases[-1] if increases else 0)
     failures = state.get("last_failure", {})
     retries = failures.get("transients", 0) if failures.get("turn") == state.get("user_turn") else 0
     reserve = min(10, 3 + min(4, outstanding) + min(3, retries))
     room = max(0, tokens - state["tokens"])
     headroom = max(0, requests - state["n"])
     estimate = min(headroom, room // growth) if growth else headroom
-    return dict(growth=growth, estimated_requests=estimate, reserve=reserve,
+    return dict(growth=growth, estimated_requests=estimate, reserve=reserve, request_room=headroom,
+                token_room=room, limiting_factor="context" if estimate < headroom else "requests",
                 prepare=bool(room and headroom and estimate <= reserve))
 
 
@@ -521,24 +523,25 @@ def hook_failures(home, tid):
         return {}
     try:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
-            row = db.execute(
-                "SELECT ts,feedback_log_body,COUNT(*) OVER () FROM logs WHERE thread_id=? "
-                "AND target='codex_hook_timing' AND feedback_log_body LIKE "
-                "'%plugin=\"pirten-handoff\"%status=Failed failed=true%' ORDER BY id DESC LIMIT 1",
-                (tid,)).fetchone()
-        if not row:
-            return dict(logged_hook_failures=0)
-        event = re.search(r'event="([A-Za-z]+)"', row[1])
-        with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=0.3)) as db:
-            failures = {}
-            for (body,) in db.execute(
-                    """SELECT feedback_log_body FROM logs WHERE thread_id=? AND target='codex_hook_timing'
-                    AND feedback_log_body LIKE '%plugin="pirten-handoff"%status=Failed failed=true%'""", (tid,)):
+            failures, latest, durations = {}, {}, []
+            for ts, body in db.execute(
+                    """SELECT ts,feedback_log_body FROM logs WHERE thread_id=? AND target='codex_hook_timing'
+                    AND feedback_log_body LIKE '%plugin="pirten-handoff"%status=Failed failed=true%'
+                    ORDER BY id DESC""", (tid,)):
                 match = re.search(r'event="([A-Za-z]+)"', body)
-                if match:
-                    failures[match[1]] = failures.get(match[1], 0) + 1
-        return dict(logged_hook_failures=row[2], hook_failure_counts=failures, last_failed_hook=event[1] if event else None,
-                    last_hook_failure_utc=datetime.fromtimestamp(row[0], timezone.utc).isoformat())
+                name = match[1] if match else "unknown"
+                failures[name] = failures.get(name, 0) + 1
+                if name not in latest:
+                    latest[name] = datetime.fromtimestamp(ts, timezone.utc).isoformat()
+                duration = re.search(r'\bms=(\d+)\b', body)
+                if duration:
+                    durations.append(int(duration[1]))
+        if not latest:
+            return dict(logged_hook_failures=0)
+        last = next(iter(latest))
+        return dict(logged_hook_failures=sum(failures.values()), hook_failure_counts=failures,
+                    last_failed_hook=last, last_hook_failure_utc=latest[last], last_failures_utc=latest,
+                    failure_ms_range=[min(durations), max(durations)] if durations else None)
     except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
         return {}
 
@@ -723,7 +726,7 @@ def recover(home, folder, args):
         if not failures.get("hook_failure_counts", {}).get("PostModelRequest"):
             raise ValueError("已有计数，必须有明确的模型 Hook 失败证据")
     info = diag.mission_info(home, cwd, tid, ref)
-    if info.get("reason") or info["action"] != "resume_work" or info["remaining"] < 1 or info["seq"] < 1:
+    if info.get("reason") or info["action"] != "resume_work" or info["handoff_slots"] < 1 or info["seq"] < 1:
         raise ValueError("缺少本会话持有的在途编排、真实进展或剩余预算")
     routes = usage_stats(Path.home()/".config/magpie/usage.jsonl", tid)
     requests, limit = thresholds(home, model)
@@ -819,6 +822,7 @@ def dispatch(home, folder, note, sha256, target=None):
             state.update(handoff_state="created", target_thread=target)
         else:
             if (state.get("handoff_state") not in ("offered", "offered_stop")
+                    or state.get("stop_reason") == "reload_required"
                     or state.get("reserved_note") or state.get("disable_auto")
                     or not state.get("auto_offered")
                     or (state.get("user_turn") or state.get("delegated_turn") or state.get("recovered_turn")) != state["auto_offered"]

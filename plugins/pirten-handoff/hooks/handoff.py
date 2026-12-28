@@ -15,7 +15,7 @@ from relay import (CONTEXT_FIELDS, FIELDS, OPTIONAL_FIELDS, ID, PIRTEN_MODEL,
                    thresholds, usage_stats, verified_delegation, pirten_route)
 from mission import progress
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runtime import record_event, observe, ordinary, UNFINISHED
+from runtime import record_event, observe, ordinary, superseded, UNFINISHED
 
 REQUESTS, TOKENS = thresholds()
 ARM = "允许 Pirten 在本会话自动新建对话并发送一次交接摘要"
@@ -486,14 +486,25 @@ def handle(ev, home, data, usage):
             eligible = (policy != "off" and not s.get("disable_auto") and not s.get("auto_offered")
                         and s.get("pause_turn") != turn
                         and (s.get("handoff_depth", 0) < 2 or (info and s.get("earned_seq")))
-                        and (not info or (not info["reason"] and info["remaining"] > int(info["action"] == "next")))
+                        and (not info or (not info["reason"] and info["handoff_slots"] > 0))
                         and matched
                         and ev.get("permission_mode") != "plan" and not s.get("active_subagents")
                         and not recovery and s.get("failed_turn") != turn and s.get("mute") != turn
                         and line not in (MANUAL, DISARM) and s.get("asked") != turn)
             link = (new_chat_from_thread(ev["cwd"], tid) if recovery
                     else new_chat(ev["cwd"], note))
-            if name == "Stop":
+            if superseded(home):
+                # Continue counting and honour cancellation while the host drains.
+                # A stale callback cannot offer a new dispatch or request another Stop.
+                s["stop_reason"] = "reload_required"
+                s.pop("auto", None)
+                s.pop("approval_turn", None)
+                result = {}
+                if s.get("reload_notice") != turn:
+                    s["reload_notice"] = turn
+                    result["systemMessage"] = ("Pirten 插件已升级。请保存进度，停写后重载宿主，"
+                                               "用 doctor 核对自然事件。接续入口：" + new_chat_from_thread(ev["cwd"], tid))
+            elif name == "Stop":
                 if due:
                     s["stop_reason"] = "handoff_priority"
                 if (due and eligible and (not ev.get("stop_hook_active") or s.get("continued") == turn)
@@ -570,7 +581,7 @@ def handle(ev, home, data, usage):
                 auto = (s.pop("auto", None) == model and ev.get("permission_mode") != "plan"
                         and not active and not recovery and s.get("failed_turn") != turn
                         and s.get("pause_turn") != turn and not s.get("disable_auto")
-                        and (not info or (not info["reason"] and info["remaining"] > int(info["action"] == "next"))))
+                        and (not info or (not info["reason"] and info["handoff_slots"] > 0)))
                 approval_turn = s.pop("approval_turn", None)
                 child_count = s.get("subagent_n", 0)
                 child_note = f"已识别子代理请求 {child_count} 次。" if child_count else ""

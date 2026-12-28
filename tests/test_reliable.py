@@ -403,6 +403,110 @@ class Reliable(unittest.TestCase):
         self.assertEqual(1,f.read_state()["n"])
         self.assertEqual(1,f.relay("status")["user_submissions"])
 
+    def test_cross_turn_requires_matching_submit_tool_model_and_fresh_host(self):
+        f = self.f
+        f.send(prompt="修复并核实")
+        f.count(100)
+        f.send("PostToolUse")
+        baseline = f.home / "start.json"
+        sample = f.relay("doctor")
+        sample["logged_hook_failures"] = 0
+        sample["health"]["sample"]["failures"] = 0
+        baseline.write_text(json.dumps(sample))
+        module = relay.diagnostic_module()
+
+        def check(ready=True, failures=0):
+            data = f.relay("doctor")
+            data.update(installed_version=version, host_ready=ready, lifecycle="current",
+                        logged_hook_failures=failures, last_hook_failure_utc="2099-01-01T00:00:00+00:00")
+            module.doctor(data, f.data/f.session, baseline)
+            return data["health"]["cross_turn"]["status"]
+
+        f.count(120)
+        self.assertEqual("awaiting_next_turn", check())
+        f.turn = str(uuid4())
+        f.send(prompt="继续核对")
+        f.count(160)
+        self.assertEqual("incomplete", check())
+        f.send("PostToolUse")
+        self.assertEqual("unverified", check(False))
+        self.assertEqual("degraded", check(failures=1))
+        self.assertEqual("verified", check())
+
+    def test_failed_submit_not_healed_by_a_different_callback(self):
+        f = self.f
+        f.send(prompt="修复并核实")
+        with closing(sqlite3.connect(f.home/"logs_2.sqlite")) as db, db:
+            db.execute("CREATE TABLE logs(id INTEGER PRIMARY KEY,thread_id,target,ts,feedback_log_body)")
+            db.execute("INSERT INTO logs VALUES(1,?,'codex_hook_timing',strftime('%s','now')+10,?)",
+                       (f.session, 'event="UserPromptSubmit" plugin="pirten-handoff" ms=2 status=Failed failed=true'))
+        f.count(120)
+        result = f.relay("doctor")
+        self.assertEqual(["UserPromptSubmit"], result["health"]["unrecovered_hooks"])
+        self.assertEqual([2, 2], result["failure_ms_range"])
+        self.assertIn("unrecovered_hook", result["auto_blockers"])
+
+    def test_stale_callback_drains_without_scheduling_and_honours_cancel(self):
+        f = self.f
+        f.send(prompt="请继续")
+        f.count(190000)
+        with patch.object(fixture.h, "superseded", return_value=True):
+            self.assertIn("重载", str(f.send("PostToolUse")))
+            self.assertEqual({}, f.send("Stop", last_assistant_message="还有进度"))
+            f.send(prompt=fixture.h.DISARM)
+        state = f.read_state()
+        self.assertTrue(state["disable_auto"])
+        self.assertNotIn("auto_offered", state)
+        self.assertEqual(1, state["n"])
+
+    def test_release_preview_binds_cache_source_and_running_version(self):
+        f = self.f
+        f.send(prompt="正式检查")
+        f.count(200)
+        cache = f.home/"plugins/cache/handoff-local/pirten-handoff"
+        (cache/"0.5.0").mkdir(parents=True)
+        with closing(sqlite3.connect(f.home/"state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id,originator,source,model_provider,model,cwd)")
+            db.execute("INSERT INTO threads VALUES(?,'Codex Desktop','vscode','magpie','pirten/test',?)",
+                       (f.session, ("\\\\?\\" if os.name == "nt" else "") + str(f.cwd)))
+        with closing(sqlite3.connect(f.home/"thread_history_1.sqlite")) as db, db:
+            db.execute("CREATE TABLE thread_turns(thread_id,status,rollout_ordinal)")
+            db.execute("INSERT INTO thread_turns VALUES(?,'inProgress',1)", (f.session,))
+        src = fixture.path.parents[1]
+        before = upgrade.stage(src, f.home)
+        self.assertEqual(version, before["runtime_versions"][f.session])
+        with patch.dict(os.environ, CODEX_THREAD_ID=f.session):
+            with self.assertRaisesRegex(ValueError, "preview-file"):
+                upgrade.stage(src, f.home, True, f.session, True, dict(before, digest="changed"))
+            with self.assertRaisesRegex(ValueError, "维护会话版本"):
+                upgrade.stage(src, f.home, True, f.session, True, before)
+        self.assertFalse((cache/version).exists())
+
+    def test_ordinary_split_preserves_local_work_and_dispatch_capacity(self):
+        f = self.f
+        f.send(prompt="请实现并验证")
+        f.count(100)
+        requirements = "[production] 核验安装\n[test] 检查本地数据"
+        start = self.task("begin","--objective","验收","--requirements",requirements,"--max-sessions","3")
+        work, verify, live = start["mission"]["tasks"]
+        self.assertEqual(["[test] 检查本地数据"], verify["acceptance"])
+        self.assertEqual(["[production] 核验安装"], live["acceptance"])
+        self.assertEqual([verify["id"]], live["depends_on"])
+        self.task("handoff","--task",work["id"],ok=False)
+        f.count(190000)
+        self.assertNotIn("create_thread", str(f.send("PostToolUse")))
+        self.assertEqual(0, f.relay("doctor")["mission_detail"]["handoff_slots"])
+
+    def test_budget_handles_latest_spike_and_checkpoint_deduplicates_whitespace(self):
+        result = relay.budget_advice(dict(input_window=[100,110,120,40120],tokens=40120,n=6),78,180000)
+        self.assertEqual(3,result["estimated_requests"])
+        self.assertEqual("context",result["limiting_factor"])
+        self.assertTrue(result["prepare"])
+        self.task("begin","--objective","执行检查")
+        for value, ok in (("Fixture  result",True),("fixture Result",False)):
+            self.task("checkpoint","--task","work","--next-step","核对输出",
+                      "--evidence",json.dumps([dict(kind="test", value=value,status="passed")]),ok=ok)
+
     def test_explicit_route_limit_survives_later_http_success(self):
         row = dict(provider="pirten",host="free.pirten.com",ep="/v1/responses",session=self.f.session)
         self.f.log.write_text("\n".join(map(json.dumps,[dict(row,status=400,err="额度耗尽"),

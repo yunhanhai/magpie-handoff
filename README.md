@@ -1,8 +1,16 @@
-# Pirten 会话交接 · Codex Desktop 试用版 0.7.0
+# Pirten 会话交接 · Codex Desktop 试用版 0.8.0
 
 用于 Windows 上经 Magpie 使用 Pirten 的本地桌面主会话。用量达到 **78 次模型请求尝试或最近一次输入 180,000 tokens** 时，在工具完成或下一条用户消息到来时提示模型整理进度。两项都是预警值，按用户描述的 100 次和 250K 上限留出余量，服务端的统计规则未经独立核实。
 
-## 0.7.0 使用边界
+## 0.8.0 升级与持续执行
+
+升级前在 App 项目根保存当前会话的 doctor JSON。安装预览记录活动会话及各自最近的事件版本。应用前对照预览的包摘要、活动会话、运行版本和缓存基线。正在使用旧缓存的进程若还能进入 0.8.0 的 Python 回调，会保留计数和取消操作，暂停新的停止复核和派发，每轮提醒一次停写重载。宿主在执行前拒绝时，需通过独立 Skill 的 doctor 从保留日志和计数库核对并手动保存。0.7.0 及更早的旧进程只能走外部核对路径。
+
+在受影响工作停写后重新加载宿主。下一次真实任务在同一对话自然产生事件时运行 doctor --host 并提供 --baseline。health.cross_turn 核对不同轮次、当前安装版本、同一模型的提交及模型和工具事件增量、去重主请求增长、新进程六项审阅和失败记录。只有 verified 支持该会话本次跨轮结论。新对话须另立基线。health.unrecovered_hooks 逐项列出缺少后续同类事件的故障。failure_ms_range 仅说明日志中的耗时范围。during_past_unsent 标出已过且无发出记录的提醒点，排查时须核对当时设置、暂停和失败原因。
+
+普通任务按环境拆分验收，紧邻的中断轮可用 reconcile --include-interrupted 单独纳入。追加独立步骤可在复核文件的 new_tasks 数组提供 id、title、after，并用 append 指向新编号。每项均需对应输入行。handoff_slots 显示保留待执行步骤后的可移交名额。近期输入增长突增会提前提示整理，实际提醒、交接阈值及停止上限按现有设置执行。
+
+## 当前供应商边界
 
 六项 Hook 由宿主全局加载，其他模型也可能有 Python 启动开销。自动行为只接受 Codex Desktop、Magpie 和本地 providers.json 中唯一指向 https://free.pirten.com/v1 的 pirten 或 pirten-fix 路由。地址缺失、配置损坏、重名、切换到其他 API 时跳过，不写计数、不注入提示。检查基于本机配置，无法证明网关后续转发的实际目的地。独立 Skill 仍可按明确指令用于本地保存、核对和任务编排，不调整 API 或模型设置。
 
@@ -57,9 +65,11 @@ python -X utf8 -I -B $relay doctor --baseline $base
 在唯一维护仓库根执行以下检查。初装仍走下文的本地市场。升级已有安装时先备份配置、安装版本和本机状态，确认没有其他正在运行的受影响会话。使用桌面版 codex.exe。版本目录只增不改，旧版本仍在磁盘也可能被已运行的宿主拒绝。新缓存可见后，在官方 /hooks 逐项核对六项的插件来源、实际路径、Python 命令和超时。审阅前不会获得信任。不要为升级结束其他会话或直接修改信任记录。
 
 ~~~powershell
-python -X utf8 -I -B .\scripts\upgrade.py
+$preview = Join-Path $env:TEMP ('pirten-preview-' + [guid]::NewGuid() + '.json')
+python -X utf8 -I -B .\scripts\upgrade.py | Set-Content -Encoding utf8 -LiteralPath $preview
+Get-Content -LiteralPath $preview
 # 核对预览及回退材料后安装
-python -X utf8 -I -B .\scripts\upgrade.py --apply
+python -X utf8 -I -B .\scripts\upgrade.py --apply --preview-file $preview
 $exe = (Get-Process codex | Select-Object -First 1).Path
 & $exe --no-daemon --no-alt-screen --sandbox read-only
 # 从官方审阅界面逐项审阅，退出后在实际 App 项目根运行
@@ -77,6 +87,12 @@ python -X utf8 -I -B $relay status --host $exe
 | during_count、next_during_request、stop_remaining、stop_blockers | 仅在指定请求的工具回调提示，错过不补发。停止复核必须有剩余预算 |
 | last_failure、logged_hook_failures、hooks.*.logged_failures | 请求失败和宿主执行失败分开。日志按会话和插件过滤，保留范围有限 |
 | intake、mission_detail、auto_blockers、handoff_state、source_thread、target_thread、takeover | 核对任务、未完项、自动交接门槛、实际派发和接手回执。auto_eligible 只是快照，创建前仍需独占登记 |
+
+### 多供应商扩展设计（未启用）
+
+将来每条配置须明确选择供应商 ID、路由别名、规范化的实际服务地址、模型和启用范围。先校验本机路由唯一且与配置完全一致。禁用、地址含凭据、重名、冲突或地址未知时跳过。每条配置独立选择关闭、只观测、提醒、持续执行或交接，新增配置默认关闭。只记录非敏感身份摘要。
+
+以配置身份摘要、项目路径摘要、线程为计数和回执的联合键。每条配置分别持有请求和上下文预算、提醒、停止上限、错误分类与恢复策略。授权绑定来源配置、目标配置、模型、项目和轮次，预留、派发及接手均重查。模型或路由变更立即停用该次自动操作，旧账只读留存。沿用当前 Pirten 状态时先确认原身份唯一，无法归属时保留历史、人工复核。上线前离线覆盖同名异址、切换模型、并发、错误恢复和跨配置回执拒绝。
 
 ### 排查路由报错但 Hook 没有失败事件
 

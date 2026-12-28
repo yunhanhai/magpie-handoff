@@ -103,11 +103,12 @@ UNSAFE = re.compile(
     r"/v1/(?:responses|chat/completions)|\b(?:Invoke-RestMethod|Invoke-WebRequest|curl|fetch|axios|"
     r"OpenAI|Anthropic|generateContent|generateText|streamText)\b", re.I)
 SCRIPTS = {".ps1", ".psm1", ".cmd", ".bat", ".sh", ".bash", ".js", ".cjs", ".mjs",
-           ".ts", ".yml", ".yaml", ".json", ".md"}
+           ".ts", ".cts", ".mts", ".tsx", ".jsx", ".yml", ".yaml", ".json", ".md", ".toml"}
+PYTHON = {".py", ".pyw", ".pyi"}
 
 
 def check_source(path, source):
-    if path.suffix.lower() == ".py":
+    if path.suffix.lower() in PYTHON:
         check_python(path, source)
         return
     if path.suffix.lower() == ".json" and "fixtures" in path.parts and path.parts[0] == "tests":
@@ -129,7 +130,7 @@ def preflight(root):
                    and (folder / d).resolve() == folder / d]
         for file in files:
             path = folder / file
-            if path.suffix.lower() in SCRIPTS | {".py"}:
+            if path.suffix.lower() in SCRIPTS | PYTHON:
                 check_source(path.relative_to(root), path.read_text(encoding="utf-8-sig"))
 
 
@@ -153,7 +154,9 @@ def audit(event, args):
         local = any(line == p or line.startswith(p + " ") for p in WRAPPED + PREFIXES)
         if local and (exe is None or exe == sys.executable) and "--host" not in line:
             return
-        if exe in (None, "git") and line.startswith(("git init -q ", "git --no-optional-locks -c core.fsmonitor=false -C ")):
+        if exe in (None, "git") and re.fullmatch(
+                r'git (?:init -q [^\r\n]+|--no-optional-locks -c core\.fsmonitor=false -C [^\r\n]+ '
+                r'status --porcelain=v2 --branch -z --untracked-files=normal)', line):
             return
         if exe in (None, "powershell") and line == JUNCTION:
             return
@@ -188,9 +191,13 @@ def run_suite():
         for name in ("USERPROFILE", "HOME", "TMPDIR", "TMP", "TEMP"):
             os.environ[name] = directory
         os.environ["CODEX_HOME"] = str(Path(directory)/".codex")
-        for key in ("CODEX_THREAD_ID", "AGENT_SKILL_STATE_DIR", "PLUGIN_DATA", "PIRTEN_HANDOFF_REQUESTS",
-                    "PIRTEN_HANDOFF_TOKENS", "GIT_DIR", "GIT_WORK_TREE"):
-            os.environ.pop(key, None)
+        for key in list(os.environ):
+            if key.startswith(("GIT_", "OPENAI_", "ANTHROPIC_", "AZURE_OPENAI_", "PIRTEN_", "MAGPIE_")) or key in (
+                    "CODEX_THREAD_ID", "AGENT_SKILL_STATE_DIR", "PLUGIN_DATA", "CODEX_API_KEY"):
+                os.environ.pop(key)
+        os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+        os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+        os.environ["GIT_TERMINAL_PROMPT"] = "0"
         suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         return 0 if result.testsRun and result.wasSuccessful() else 1

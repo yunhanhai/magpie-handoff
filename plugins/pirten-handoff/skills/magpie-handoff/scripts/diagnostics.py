@@ -122,7 +122,7 @@ def blockers(result, state, turn, task):
     if task:
         if task.get("reason"):
             reasons.append(task["reason"])
-        elif task["remaining"] <= int(task["action"] == "next"):
+        elif task["handoff_slots"] < 1:
             reasons.append("max_sessions")
     if state.get("handoff_depth", 0) >= 2 and not (task and state.get("earned_seq")):
         reasons.append("chain_without_progress")
@@ -187,6 +187,8 @@ def report(result, home, folder, host=None, advice=None):
         if floor < n < result["request_threshold"] and n >= root_count), None
         ) if not result["due"] and result["continue_during"] != "off" else None
     result["during_count"] = len(result["during_sent"])
+    result["during_past_unsent"] = [n for n in result["during_requests"] if n < root_count
+                                    and n not in result["during_sent"]] if result["continue_during"] != "off" else []
     result["during_trigger"] = "PostToolUse at exact root count before handoff"
     result["last_failure"] = {k:v for k,v in state.get("last_failure", {}).items() if k != "request_hash"} or None
     if not result["last_failure"] and state.get("failed_turn"):
@@ -222,7 +224,9 @@ def report(result, home, folder, host=None, advice=None):
         reasons.append("turn_or_model_mismatch")
     result["auto_blockers"] = reasons
     result["auto_eligible"] = not reasons
-    result["stop_blockers"] = [k for k in reasons if k not in ("policy_off", "disabled", "below_threshold")]
+    result["stop_blockers"] = [k for k in reasons if k not in ("policy_off", "disabled", "below_threshold",
+                                                               "max_sessions") or (k == "max_sessions" and
+                                                               (info or {}).get("reason") == "max_sessions")]
     if result["due"]:
         result["stop_blockers"].append("handoff_priority")
     if not result["stop_remaining"]:
@@ -232,6 +236,41 @@ def report(result, home, folder, host=None, advice=None):
     result["recovery_action"] = ("review_/hooks" if result["host_ready"] is False else
         "load_fresh_session_and_verify_events" if result["lifecycle"] != "current" else
         "check_latest_failure" if "failed_turn" in reasons else None)
+
+
+CORE_EVENTS = ("UserPromptSubmit", "PostModelRequest", "PostToolUse")
+
+
+def transition(result, baseline, growth, issues):
+    """Require fresh, coherent evidence from a later user turn in this very session."""
+    hooks = result["hooks"]
+    submit = hooks["UserPromptSubmit"]
+    turn = submit.get("turn")
+    installed = result["installed_version"]
+    previous = (baseline or {}).get("hooks", {}).get("UserPromptSubmit", {}).get("turn")
+    pending = []
+    for name in CORE_EVENTS:
+        event = hooks[name]
+        if (not turn or not installed or event.get("last_version") != installed
+                or event.get("turn") != turn or not submit.get("model")
+                or event.get("model") != submit["model"] or not event.get("runs")
+                or (growth and growth["runs"][name] <= 0)):
+            pending.append(name)
+    if "version_mismatch" in issues or "new_hook_failures" in issues or "counter_regressed" in issues:
+        status = "degraded"
+    elif not previous or previous == turn:
+        status = "awaiting_next_turn" if previous else "baseline_required"
+    elif pending or result.get("user_turn") != turn:
+        status = "incomplete"
+    elif (result["host_ready"] is not True or result.get("logged_hook_failures") is None
+          or growth.get("identified_root", 0) <= 0 or not baseline.get("runtime_version")
+          or result.get("runtime_version") != installed
+          or baseline.get("logged_hook_failures") != result["logged_hook_failures"]
+          or "unrecovered_hook" in issues or "no_model_event_after_failure" in issues):
+        status = "unverified"
+    else:
+        status = "verified"
+    return dict(status=status, previous_turn=previous, turn=turn, pending=pending)
 
 
 def doctor(result, folder, baseline=None, expected=None):
@@ -246,9 +285,10 @@ def doctor(result, folder, baseline=None, expected=None):
     sample = dict(thread=folder.name, directory=str(folder), routes=routes, runs=runs,
                   failures=failures, identified_root=root)
     issues, actions = [], []
-    growth = None
+    growth = prior = None
     if baseline:
-        old = json.loads(baseline.read_text(encoding="utf-8-sig"))["health"]["sample"]
+        prior = json.loads(baseline.read_text(encoding="utf-8-sig"))
+        old = prior["health"]["sample"]
         if old["thread"] != folder.name or old["directory"] != str(folder):
             raise ValueError("只能对比同一项目、同一会话的 doctor 结果")
         growth = dict(routes=routes-old["routes"], runs={k:runs[k]-old["runs"][k] for k in EVENTS})
@@ -258,6 +298,14 @@ def doctor(result, folder, baseline=None, expected=None):
             issues.append("model_hook_stalled")
         if failures is not None and old["failures"] is not None and failures > old["failures"]:
             issues.append("new_hook_failures")
+        if failures is not None and old["failures"] is not None and failures < old["failures"]:
+            issues.append("failure_history_truncated")
+        if root is not None and old.get("identified_root") is not None:
+            growth["identified_root"] = root - old["identified_root"]
+            if growth["identified_root"] < 0:
+                issues.append("counter_regressed")
+            elif growth["routes"] > 0 and not growth["identified_root"]:
+                issues.append("no_new_identified_request")
     if result["host_ready"] is False:
         issues.append("host_not_ready")
         actions.append("核对来源、路径和内容，再在官方 /hooks 逐项审阅并重新检查 --host")
@@ -266,6 +314,11 @@ def doctor(result, folder, baseline=None, expected=None):
     if failures and (not hooks["PostModelRequest"].get("last_utc") or
                      hooks["PostModelRequest"]["last_utc"] <= result["last_hook_failure_utc"]):
         issues.append("no_model_event_after_failure")
+    unresolved = [name for name, when in result.get("last_failures_utc", {}).items()
+                  if name in CORE_EVENTS and (hooks[name].get("last_utc") or "") <= when]
+    if unresolved:
+        issues.append("unrecovered_hook")
+        actions.append("按事件核对失败后同类自然回调。提交缺失时用 read_thread 核实原话并保留手动接续")
     if gap and gap > 0:
         issues.append("route_ahead_of_identified")
     if expected and result.get("mission") != expected:
@@ -281,11 +334,23 @@ def doctor(result, folder, baseline=None, expected=None):
         actions.append("先核对在途任务并保存进展，等相关任务停写后重载宿主，再对照运行版本及事件增量")
         if result["due"] and result.get("mission") and result["handoff_state"] == "idle":
             actions.append("仅当前受信首轮可预览 recover，核实真实进展和授权后才可 --offer")
+    check = transition(result, prior, growth, issues)
+    if check["status"] == "incomplete":
+        issues.append("incomplete_turn")
     result["health"] = dict(sample=sample, growth=growth, issues=issues, actions=actions,
+                            cross_turn=check, unrecovered_hooks=unresolved,
                             routes_minus_identified_root=gap, missing_events=[k for k in EVENTS if not runs[k]])
     for issue in issues:
         if issue in ("mission_link_missing", "mission_link_conflict", "mission_unavailable",
-                     "model_hook_stalled", "counter_regressed", "new_hook_failures", "no_model_event_after_failure"):
+                     "model_hook_stalled", "counter_regressed", "new_hook_failures", "no_model_event_after_failure",
+                     "incomplete_turn", "unrecovered_hook", "no_new_identified_request"):
             result["auto_blockers"].append(issue)
             result["stop_blockers"].append(issue)
             result["auto_eligible"] = False
+    result["stop_blockers"] = list(dict.fromkeys(result["stop_blockers"]))
+    if result.get("stop_reason") == "reload_required" and result["lifecycle"] == "current":
+        result["auto_eligible"] = False
+        result["auto_blockers"].append("reload_required")
+        result["recovery_action"] = "verify_reloaded_turn"
+    if not result["auto_eligible"] and not result.get("recovery_action") and unresolved:
+        result["recovery_action"] = "preserve_progress_and_reload"

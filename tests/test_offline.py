@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -106,6 +107,18 @@ class OfflinePolicy(unittest.TestCase):
         for event in ("socket.connect", "socket.getaddrinfo", "os.system", "os.spawn", "os.startfile"):
             with self.assertRaises(PermissionError):
                 checks.audit(event, ())
+
+    def test_offline_children_do_not_inherit_transport_or_external_git_configuration(self):
+        if subprocess.Popen is checks.OfflineProcess or subprocess.Popen.__name__ == "OfflineProcess":
+            self.assertEqual(os.devnull, os.environ["GIT_CONFIG_GLOBAL"])
+            self.assertEqual("0", os.environ["GIT_TERMINAL_PROMPT"])
+            self.assertFalse(any(k.startswith(("OPENAI_", "PIRTEN_", "MAGPIE_")) for k in os.environ))
+        for suffix in (".pyw", ".pyi"):
+            with self.assertRaises(ValueError):
+                checks.check_source(Path("test" + suffix), "import socket")
+        with self.assertRaises(PermissionError):
+            checks.audit("subprocess.Popen", ("git", ["git","--no-optional-locks","-c","core.fsmonitor=false",
+                                                       "-C","repo","fetch","remote"]))
 
     def test_only_read_only_host_methods_reach_the_wire(self):
         stream = io.BytesIO()

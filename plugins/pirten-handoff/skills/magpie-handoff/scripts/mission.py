@@ -419,9 +419,10 @@ def _requirements(state):
     return [line.strip() for line in state.get("requirements", "").splitlines() if line.strip()]
 
 
-def _track_source(state, session):
+def _track_source(state, session, include_interrupted=False):
     """Anchor only a real, active Desktop turn. Standalone missions have no Desktop dependency."""
-    if session in state.get("sources", {}):
+    existing = state.get("sources", {}).get(session)
+    if existing and not include_interrupted:
         return
     path = _home()/"thread_history_1.sqlite"
     if not path.exists() or session != os.environ.get("CODEX_THREAD_ID"):
@@ -431,8 +432,22 @@ def _track_source(state, session):
             return
         row = db.execute("SELECT turn_id,status,rollout_ordinal FROM thread_turns WHERE thread_id=? "
                          "ORDER BY rollout_ordinal DESC LIMIT 1", (session,)).fetchone()
-    if row and row[1] == "inProgress":
-        state.setdefault("sources", {})[session] = dict(turn=row[0], start=row[2])
+        if not row or row[1] != "inProgress":
+            return
+        anchor = existing or dict(turn=row[0], start=row[2])
+        # A model switch may start a replacement turn with no composer item.
+        # Enrol only contiguous interrupted predecessors, never completed history.
+        if include_interrupted or not db.execute(
+                "SELECT 1 FROM thread_items WHERE thread_id=? AND item_type='userMessage' "
+                "AND rollout_ordinal>=? LIMIT 1", (session, anchor["start"])).fetchone():
+            for previous, status, ordinal in db.execute(
+                    "SELECT turn_id,status,rollout_ordinal FROM thread_turns WHERE thread_id=? "
+                    "AND rollout_ordinal<? ORDER BY rollout_ordinal DESC", (session, anchor["start"])):
+                if status != "interrupted":
+                    break
+                anchor["start"] = ordinal
+                anchor.setdefault("interrupted", []).append(previous)
+        state.setdefault("sources", {})[session] = anchor
 
 
 def _source_lines(state):
@@ -465,7 +480,11 @@ def _review(state):
     removed = sorted(set(known) - {line["key"] for line in lines})
     snapshot = [lines, known, state["requirements"], state["tasks"], state["constraints"], state["stop_conditions"]]
     revision = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
-    return dict(mode="desktop", pending=pending, removed=removed, count=len(lines), revision=revision)
+    mapped = {i for item in known.values() for i in item["requirements"]}
+    unmapped = sorted(set(range(1, len(_requirements(state))+1)) - mapped)
+    return dict(mode="desktop", pending=pending, removed=removed, count=len(lines), revision=revision,
+                unmapped=unmapped, interrupted=[turn for source in state["sources"].values()
+                                               for turn in source.get("interrupted", [])])
 
 
 def reconcile(args):
@@ -478,18 +497,37 @@ def reconcile(args):
                 or task["owner_session"] != args.session or task.get("pending_handoff")):
             raise ValueError("只允许正在执行的任务持有者复核来源")
         enrolled = args.session in state.get("sources", {})
-        _track_source(state, args.session)
+        include = getattr(args, "include_interrupted", False)
+        if include and (args.review_file or args.session != os.environ.get("CODEX_THREAD_ID")):
+            raise ValueError("须由当前会话先单独纳入连续中断轮，再逐行复核")
+        _track_source(state, args.session, include)
         review = _review(state)
         if review["mode"] != "desktop":
             raise ValueError("没有当前会话可核实的来源记录")
         if not args.review_file:
-            if not enrolled:
+            if not enrolled or include:
                 _write(path, state)
             return review
         data = json.loads(args.review_file.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict) or data.get("revision") != review["revision"] or review["removed"]:
             raise ValueError("原始输入或计划已变化，请重新核对来源")
         previous = len(_requirements(state))
+        covered = set(range(1, previous+1)) - set(_coverage(state)["missing_requirements"])
+        new_tasks = {}
+        for addition in data.get("new_tasks", []):
+            # A new step can only follow an existing step. Never rewrite existing dependencies.
+            parent = _find(state, addition["after"])
+            name = addition["id"]
+            if (not TASK_ID.fullmatch(name) or any(t["id"] == name for t in state["tasks"])
+                    or parent["status"] not in ("completed", "in_progress", "pending")):
+                raise ValueError("新增任务编号或前置任务无效")
+            criteria = [row["text"] for row in data.get("append", []) if row["task"] == name]
+            new_task = _expand(_validate_tasks([dict(id=name, title=addition["title"], acceptance=criteria)]))[0]
+            new_task["depends_on"] = [parent["id"]]
+            new_tasks[name] = new_task
+            state["tasks"].insert(state["tasks"].index(parent)+1, new_task)
+        if new_tasks and state["session_count"] + sum(t["status"] == "pending" for t in state["tasks"]) > state["max_sessions"]:
+            raise ValueError("新增任务超出预算，请将关联验收追加到现有任务")
         for addition in data.get("append", []):
             target = _find(state, addition["task"])
             text = _require_text(addition["text"], "新增需求", 2000)
@@ -497,7 +535,8 @@ def reconcile(args):
                     or text in _requirements(state)):
                 raise ValueError("每条新增要求必须独立且指向未完成任务")
             state["requirements"] = _require_text(state["requirements"]+"\n"+text, "requirements")
-            target["acceptance"].append(text)
+            if target["id"] not in new_tasks:
+                target["acceptance"].append(text)
         labels = _requirements(state)
         pending = {line["key"]:line for line in review["pending"]}
         if not pending or set(data.get("items", {})) != set(pending):
@@ -512,6 +551,10 @@ def reconcile(args):
             entry = dict(sha256=line["sha256"], requirements=ids)
             if not ids:
                 entry["context"] = _require_text(item["context"], "背景说明", 300)
+            elif set(ids) <= covered:
+                if not item.get("reference"):
+                    raise ValueError("新增输入仅指向已验收项。新要求用 append，原要求回溯用 reference 说明依据")
+                entry["reference"] = _require_text(item["reference"], "历史对应依据", 300)
             if "waiver" in item:
                 if len(ids) != 1:
                     raise ValueError("每个明确豁免只能对应一项需求")
@@ -522,7 +565,8 @@ def reconcile(args):
             raise ValueError("新增需求缺少来源")
         if not any(row["requirements"] for row in state["source_map"].values()):
             raise ValueError("不能把全部原始输入标为背景")
-        _event(state, "reconciled", session=args.session, added=len(labels)-previous, lines=len(pending))
+        _event(state, "reconciled", session=args.session, added=len(labels)-previous, lines=len(pending),
+               new_tasks=list(new_tasks))
         _write(path, state)
         return dict(ok=True, review=_review(state), requirements_count=len(labels))
 
@@ -598,7 +642,11 @@ def _verify_finish(state, task, summary, evidence, confirmation=None):
             issues.append("原始输入尚未逐行复核，请用 reconcile 对照原话并合并追加要求")
         if final and confirmation != review["revision"]:
             issues.append("交付前须复核 status --verbose 原始要求与证据，并传 --confirm-review 当前 revision")
-        values = set()
+        if final and review["unmapped"]:
+            issues.append(f"原始需求缺少来源映射 {review['unmapped']}")
+        values = {re.sub(r"\s+", "", proof["value"]).lower()
+                  for other in state["tasks"] if other["status"] == "completed"
+                  for proof in other.get("result", {}).get("evidence", [])}
         for proof in evidence:
             value = re.sub(r"\s+", "", proof["value"]).lower()
             if (len(proof.get("covers", [])) > 1 or len(proof.get("requirements", [])) > 1
@@ -774,10 +822,7 @@ def init(args):
     _event(state, "created", objective=state["objective"])
     if getattr(args, "action", None) == "begin":
         # One lock and one durable write: a duplicate start cannot take a second slot.
-        tasks = _load_tasks(args.tasks) if args.tasks else _validate_tasks([
-            dict(id="work", title="按原始要求实施", acceptance=[state["objective"]]),
-            dict(id="verify", title="核对原始目标并实际验收", depends_on=["work"],
-                 acceptance=_requirements(state))])
+        tasks = _load_tasks(args.tasks) if args.tasks else _ordinary_plan(state)
         if any(t["repeat"] > state["max_rounds"] for t in tasks):
             raise ValueError("单项重复次数超出预算")
         state["tasks"] = _expand(tasks)
@@ -794,6 +839,21 @@ def init(args):
             raise ValueError(f"任务已存在：{path}")
         _write(path, state)
     return {"ok": True, "mission": state, "file": str(path)}
+
+
+def _ordinary_plan(state):
+    labels = _requirements(state)
+    # Keep final verification independent of implementation. Live conditions
+    # should not block unrelated local checks when a separate slot exists.
+    live = [label for label in labels if _scope(label) == "production"]
+    local = [label for label in labels if _scope(label) != "production"]
+    split = bool(live and local and state["max_sessions"] >= 3)
+    tasks = [dict(id="work", title="按原始要求实施", acceptance=[state["objective"]]),
+             dict(id="verify", title="逐项核实原始要求", depends_on=["work"],
+                  acceptance=local if split else labels)]
+    if split:
+        tasks.append(dict(id="live", title="核实正式业务行为", depends_on=["verify"], acceptance=live))
+    return _validate_tasks(tasks)
 
 
 def plan(args):
@@ -852,6 +912,7 @@ def status(args):
             "completed": completed, "total": len(state["tasks"])}, "updated_at": state["updated_at"],
             "skills": state.get("skills", []), "stop_conditions": state.get("stop_conditions", [])}
     result["coverage"] = _coverage(state)
+    result["handoff_slots"] = max(0, state["max_sessions"] - state["session_count"] - pending)
     if getattr(args, "verbose", False):
         result["source_review"] = _review(state)
         result["source_map"] = state.get("source_map", {})
@@ -1002,9 +1063,13 @@ def transfer(args):
         pending = task.get("pending_handoff")
         if preparing and owner != args.session:
             raise ValueError("只有执行中的任务所属会话可以登记移交")
-        if state["session_count"] >= state["max_sessions"]:
-            raise ValueError("已达到 max_sessions，不能移交到新会话")
+        required = sum(item["status"] == "pending" for item in state["tasks"])
+        if state["session_count"] + (required if preparing else 0) >= state["max_sessions"]:
+            raise ValueError("max_sessions 不足以移交并保留待执行任务名额")
         if preparing:
+            review = _review(state)
+            if review.get("pending") or review.get("removed"):
+                raise ValueError("移交前先 reconcile 核对用户追加和变化")
             if pending:
                 raise ValueError("已有移交登记，请用 status --verbose 核对原标记")
             root = Path.cwd().resolve()
@@ -1091,8 +1156,9 @@ def checkpoint(args):
         if passed:
             _coverage(state, task, evidence)
         entries = task.setdefault("checkpoints", [])
-        seen = {e["value"] for entry in entries for e in entry["evidence"] if e["status"] == "passed"}
-        if passed and all(e["value"] in seen for e in evidence):
+        seen = {re.sub(r"\s+", "", e["value"]).casefold() for entry in entries
+                for e in entry["evidence"] if e["status"] == "passed"}
+        if passed and all(re.sub(r"\s+", "", e["value"]).casefold() in seen for e in evidence):
             raise ValueError("没有新增的验收证据，不能重复登记进展")
         entries.append(dict(at=_now(), session=args.session, attempt=task["attempts"],
                             next_step=step, evidence=evidence))
@@ -1126,6 +1192,7 @@ def progress(home, root, session, ref):
             return {"reason": "busy"}
         active = [t for t in tasks if t["status"] == "in_progress"]
         left = state["max_sessions"] - state["session_count"]
+        pending = sum(t["status"] == "pending" for t in tasks)
         if active:
             task = active[0]
             if len(active) != 1 or task["owner_session"] != session or state["status"] != "active":
@@ -1149,6 +1216,7 @@ def progress(home, root, session, ref):
         if type(seq) is not int or seq < 0:
             return {"reason": "invalid_mission"}
         return dict(reason=None, task=task["id"], action=action, remaining=left,
+                    handoff_slots=max(0, left-pending),
                     outstanding=sum(t["status"] in ("pending", "in_progress") for t in tasks),
                     seq=seq, coverage=_coverage(state))
     except (OSError, KeyError, IndexError, ValueError, TypeError, AttributeError):
@@ -1347,6 +1415,7 @@ def main():
     review.add_argument("--task", required=True)
     review.add_argument("--session", required=True)
     review.add_argument("--review-file", type=Path)
+    review.add_argument("--include-interrupted", action="store_true", help="补查认领前紧邻的中断轮次")
     review.set_defaults(handler=reconcile)
     common(take); take.add_argument("--task", required=True); take.add_argument("--session", required=True); take.set_defaults(handler=claim)
     for name in ("handoff", "resume"):

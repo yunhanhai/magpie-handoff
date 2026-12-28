@@ -25,6 +25,17 @@ UNFINISHED = re.compile(r"仍(?:有|待|需)|尚(?:有|需|待|未)|未完成|�
                         r"\b(?:pending|remaining|next step|still need)\b", re.I)
 
 
+def superseded(home):
+    """An older process can still receive callbacks after a newer cache is staged."""
+    cache = home / "plugins/cache/handoff-local/pirten-handoff"
+    if Path(__file__).resolve().parents[1] != cache / VERSION:
+        return False
+    current = tuple(map(int, VERSION.split(".")))
+    return any(tuple(map(int, child.name.split("."))) > current
+               for child in cache.iterdir() if re.fullmatch(r"\d+\.\d+\.\d+", child.name)
+               and (child / ".codex-plugin/plugin.json").is_file())
+
+
 def record_event(db, event):
     """Each version writes its own heartbeat; legacy databases stay readable."""
     db.execute("CREATE TABLE IF NOT EXISTS hook_runs (event TEXT PRIMARY KEY, version TEXT, "
@@ -96,7 +107,7 @@ def ordinary(state, line, turn, tid):
     request = re.split(r"[。！!\n]", line, maxsplit=1)[0]
     mixed = (request != line and request.startswith(("请", "帮我")) and ACTION.search(request)
              and not DISCUSS.search(request) and not DISCUSS.search(line.rstrip("？? \n")))
-    if not ACTION.search(line) or (DISCUSS.search(line) and not mixed) or "codex://threads/" in line:
+    if not ACTION.search(line) or (DISCUSS.search(line) and not mixed):
         return ""
     fingerprint = hashlib.sha256(line.encode()).hexdigest()
     mid = "work-" + turn
@@ -106,6 +117,7 @@ def ordinary(state, line, turn, tid):
             f"优先接续已关联编排；没有编排则在 App 根从 Skill 的 scripts 运行 mission.py begin "
             f"--project <目标目录> --id {mid} --session $env:CODEX_THREAD_ID --objective <验收目标> "
             "--requirements-file <项目外UTF-8文件>，每项独立需求单独一行，正式实测前加 [production]。"
-            "按需用 --tasks 指定按依赖排序的计划。默认串行实施和最终验收。"
+            "链接接续先 read_thread。有中断时核实 --include-interrupted。按需用 --tasks 指定依赖。"
+            "正式实测独立验收，新增步骤用 reconcile 的 new_tasks 并复核剩余名额。"
             "begin 已认领首项。先用 reconcile 逐行核对原始输入和追加要求，再用 checkpoint 或 complete 记录真实证据。"
             "单步任务直接验收。仅咨询、被叫停、待决定或未获授权不得执行。此提示不增加授权。")

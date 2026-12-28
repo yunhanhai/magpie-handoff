@@ -78,6 +78,60 @@ class SourceReview(unittest.TestCase):
         self.finish("second",proofs,rev,False)
         self.assertEqual("completed",self.finish("second",proofs,self.state()["source_review"]["revision"])["mission_status"])
 
+    def test_interrupted_turn_enrolment_stops_at_completed_history(self):
+        previous = str(uuid4())
+        self.db.execute("INSERT INTO thread_turns VALUES(?,?,'completed',-5)", (self.f.session,str(uuid4())))
+        self.db.execute("INSERT INTO thread_turns VALUES(?,?,'interrupted',-2)", (self.f.session,previous))
+        for ordinal in (-4, -1):
+            self.db.execute("INSERT INTO thread_items VALUES(?,?,'userMessage',?,?,?)",
+                            (self.f.session,previous,str(uuid4()),json.dumps(dict(content=[dict(text="初始要求")])),ordinal))
+        self.db.commit()
+        self.assertEqual(2, self.review()["count"])
+        args = ("reconcile","--task","first","--session",self.f.session,"--include-interrupted")
+        review = self.env.mission(*args)
+        self.assertEqual(3, review["count"])
+        self.assertEqual([previous], self.env.mission(*args)["interrupted"])
+        self.assertEqual([1], review["unmapped"])
+        self.assertNotIn("初始要求", Path(self.state()["file"]).read_text(encoding="utf8"))
+        self.env.mission("handoff", "--task","first",ok=False)
+
+    def test_extra_step_is_atomic_bounded_and_preserves_the_existing_attempt(self):
+        review = self.review()
+        a, b = [row["key"] for row in review["pending"]]
+        data = dict(revision=review["revision"], items={a:dict(requirements=[1]),b:dict(requirements=[2])},
+                    new_tasks=[dict(id="export", title="导出验证", after="first")],
+                    append=[dict(task="export",text="[production] 验证导出")])
+        self.review(dict(data, append=[]), False)
+        self.assertEqual(review, self.review())
+        self.review(data)
+        state = self.state()
+        self.assertEqual(1, state["session_count"])
+        self.assertEqual(1, state["handoff_slots"])
+        self.assertEqual(["first","export","second"], [row["id"] for row in state["task_list"]])
+        self.assertEqual(["first"], state["task_list"][1]["depends_on"])
+        self.assertEqual(["[production] 验证导出"], state["task_list"][1]["acceptance"])
+        self.add("追加本地检查")
+        change = self.review()
+        extra = dict(revision=change["revision"],items={change["pending"][0]["key"]:dict(requirements=[3,4])},
+                     new_tasks=[dict(id=name, title=name, after="first") for name in ("audit","report")],
+                     append=[dict(task=name,text=name) for name in ("audit","report")])
+        self.review(extra, False)
+        self.assertEqual(change, self.review())
+
+    def test_past_result_cannot_silently_cover_new_input_or_repeated_proof(self):
+        review = self.review()
+        self.review(dict(revision=review["revision"],items={line["key"]:dict(requirements=[1])
+                                                          for line in review["pending"]}))
+        self.finish("first",[self.proof(1,"检测报告甲导出成功")])
+        self.env.mission("claim","--task","second")
+        self.add("增加验收")
+        rev = self.state()["source_review"]
+        data = dict(revision=rev["revision"],items={rev["pending"][0]["key"]:dict(requirements=[1])})
+        self.file.write_text(json.dumps(data))
+        self.env.mission("reconcile","--task","second","--session",self.f.session,
+                         "--review-file",str(self.file),ok=False)
+        self.assertEqual(rev,self.state()["source_review"])
+
     def test_waiver_never_credited_as_pass_and_unrun_blocks(self):
         review = self.review()
         a,b = [line["key"] for line in review["pending"]]

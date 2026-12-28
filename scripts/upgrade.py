@@ -61,6 +61,7 @@ def running_sessions(home):
                                     AND n.rollout_ordinal>t.rollout_ordinal)"""):
                 row = threads.execute("SELECT originator,source,model_provider,model FROM threads WHERE id=?",
                                       (tid,)).fetchone()
+                # The projection retains orphan turns even after their thread is removed.
                 if row and row[:3] == ("Codex Desktop", "vscode", "magpie") and (
                         not row[3] or row[3].startswith(("pirten/", "pirten-fix/"))):
                     active.append(tid)
@@ -69,7 +70,38 @@ def running_sessions(home):
         raise ValueError("无法核实桌面活动会话，保留当前安装") from error
 
 
-def stage(plugin, home, apply=False, maintenance=None, require_history=False):
+def session_versions(plugin, home, sessions):
+    """Read the recorded version, never infer it from the cache directory."""
+    versions = dict.fromkeys(sessions or ())
+    if not versions:
+        return versions
+    spec = importlib.util.spec_from_file_location("release_relay", plugin / "skills/magpie-handoff/scripts/relay.py")
+    relay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(relay)
+    with closing(sqlite3.connect((home/"state_5.sqlite").as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
+        if "cwd" not in {row[1] for row in db.execute("PRAGMA table_info(threads)")}:
+            return versions
+        for tid in versions:
+            row = db.execute("SELECT cwd FROM threads WHERE id=?", (tid,)).fetchone()
+            if not row or not row[0] or not Path(row[0]).is_dir() or not relay.ID.fullmatch(tid):
+                continue
+            # Desktop stores extended Windows paths. Hooks usually receive drive paths.
+            cwd = row[0]
+            if os.name == "nt" and cwd.startswith("\\\\?\\"):
+                cwd = "\\\\" + cwd[8:] if cwd.startswith("\\\\?\\UNC\\") else cwd[4:]
+            folder = relay.project_dir(home, cwd) / tid
+            path = relay.counter_path(folder, home/"plugins/data/pirten-handoff-handoff-local", cwd)
+            if not path.is_file():
+                continue
+            with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=1)) as counter:
+                if counter.execute("SELECT 1 FROM sqlite_master WHERE name='hook_runs'").fetchone():
+                    last = counter.execute("SELECT version FROM hook_runs ORDER BY last_utc DESC LIMIT 1").fetchone()
+                    if last:
+                        versions[tid] = last[0]
+    return versions
+
+
+def stage(plugin, home, apply=False, maintenance=None, require_history=False, preview=None):
     plugin = plugin.resolve(strict=True)
     contents = hashes(plugin)
     checks.preflight(plugin.parents[1])
@@ -86,16 +118,23 @@ def stage(plugin, home, apply=False, maintenance=None, require_history=False):
     if not versions or any(tuple(map(int,v.split("."))) > tuple(map(int,version.split("."))) for v in versions):
         raise ValueError("缺少安装基线或版本倒退")
     result = dict(version=version, previous=versions, files=len(contents), path=str(target))
+    result["digest"] = hashlib.sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
     if target.exists():
         if contents != hashes(target):
             raise ValueError("拒绝替换同版本已审阅内容，请使用新版本号")
         return dict(result, status="unchanged")
     result["active_sessions"] = running_sessions(home)
-    result["digest"] = hashlib.sha256(json.dumps(contents, sort_keys=True).encode()).hexdigest()
+    result["runtime_versions"] = session_versions(plugin, home, result["active_sessions"])
+    result["activation"] = "save_and_reload" if result["active_sessions"] else "review_then_verify"
     if not apply:
         return dict(result, status="preview")
     if maintenance and maintenance != os.environ.get("CODEX_THREAD_ID"):
         raise ValueError("只能明确指定当前维护会话，不能排除其他会话")
+    if require_history:
+        if not preview or preview != dict(result, status="preview"):
+            raise ValueError("需要与源码、安装基线和活动版本一致的 --preview-file")
+        if maintenance and result["runtime_versions"].get(maintenance) != versions[-1]:
+            raise ValueError("当前维护会话版本未知或已落后，先停写并重载，或在全部任务结束后安装")
     with tempfile.TemporaryDirectory(prefix=".pirten-", dir=cache.parent) as temp:
         staged = Path(temp).resolve() / version
         for name in FILES:
@@ -108,21 +147,24 @@ def stage(plugin, home, apply=False, maintenance=None, require_history=False):
             raise ValueError("没有可核实的桌面轮次，保留当前安装")
         if set(live or ()) - {maintenance}:
             raise ValueError("仍有其他活动 Pirten 会话，请等任务结束后重新预览")
-        if live != result["active_sessions"]:
+        if live != result["active_sessions"] or session_versions(plugin, home, live) != result["runtime_versions"]:
             raise ValueError("活动会话已变化，请重新预览")
         if set(versions) != {v.name for v in cache.iterdir() if re.fullmatch(r"\d+\.\d+\.\d+", v.name)}:
             raise ValueError("安装基线已变化，请重新预览")
         staged.rename(target)
-    return dict(result, status="staged_review_required")
+    return dict(result, status="staged_review_required", reload_sessions=live or [],
+                cross_turn="pending_natural_events")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--preview-file", type=Path, help="应用前核实上一次预览 JSON")
     parser.add_argument("--maintenance-thread", help="已完成开发和备份、可在此轮结束后重载的当前维护会话")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    preview = json.loads(args.preview_file.read_text(encoding="utf-8-sig")) if args.preview_file else None
     print(json.dumps(stage(root / "plugins/pirten-handoff",
                            Path(os.environ.get("CODEX_HOME") or Path.home()/".codex"), args.apply,
-                           args.maintenance_thread, require_history=True),
+                           args.maintenance_thread, require_history=True, preview=preview),
                      ensure_ascii=False))

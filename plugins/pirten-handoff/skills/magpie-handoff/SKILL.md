@@ -73,7 +73,11 @@ Hook 的继续提醒模式可用 `relay.py config --continue-mode off|user|norma
 
 在用户授权后，`relay.py config --continue-mode both --continue-on-stop bounded --stop-limit 3` 开启有上限的停止复核。仅 `normal` 和 `both` 支持。`once` 只在明确继续短指令后复核一次，默认 `off`。复核消耗模型请求，不算用户互动，不增加授权。遇到停止要求、任务完成、待用户决定或无进展立即收尾。优先主动执行可行的下一步，不要为触发 Hook 提前结束回复。
 
-### 0.6 普通任务与宿主核对
+### 普通任务与宿主核对
+
+0.8.0 先看 doctor 的 health、during_past_unsent、budget 和各事件 last_version。升级前记录同会话基线，核对活动会话和执行版本。完成备份、保存进度并停写后再切换。重载后下一轮用 doctor --host 加 --baseline 复核 health.cross_turn。版本落后、提交失败或只有同轮增长时，保留实际证据与原链接，按需要手动接续。宿主拒绝回调时必须从独立入口核对。禁止凭新宿主可信就认定旧会话已恢复。
+
+切换模型导致首条消息处于紧邻中断轮时，用 read_thread 逐条核对。缺少首条来源时由当前持有者单独执行 reconcile --include-interrupted，再按新 revision 复核。核对 source_review.unmapped、pending、removed。追加要求针对已有验收项时，用 append 新增可验证条件。仅回溯已完成的原始要求可填写 reference 说明依据。新增独立步骤可在同份复核文件中给 new_tasks 填入含 id、title、after 的对象数组，after 指向前置任务，append 将新要求分配给新任务。复核后检查顺序、验收环境和 handoff_slots。交接前先处理变化，接手续用原计划和剩余预算。
 
 收到普通执行任务提示时先核对原始用户要求。Hook 在本机保存来源、指纹和实施、验收两个阶段，不保存原文。多阶段且没有已有编排时，在 App 根执行 “mission.py begin --project <目标项目> --id <提示中的 work-ID> --session $env:CODEX_THREAD_ID --objective <验收结果> --requirements <脱敏需求>”。可传 --tasks <项目外的 JSON> 和 --max-sessions <名额> 细分。此操作已认领首项，不要再 claim。已有编排先用 status 核对。普通未关联任务只有明确未完、发生工具活动和主请求时才有一次复核机会。工具次数不能充当验收证据。继续复核需新 checkpoint 或 complete。明确结束、需要用户决定或无进展即停止。
 
