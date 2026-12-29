@@ -108,6 +108,444 @@ class Coordinated(unittest.TestCase):
         file.write_text(json.dumps(data), encoding="utf8")
         return self.run_task("reconcile", "--task", task, "--review-file", str(file), ok=ok)
 
+    def route_file(self, changes):
+        file = self.f.home / "reroute.json"
+        file.write_text(json.dumps(changes), encoding="utf8")
+        return str(file)
+
+    def test_waypoint_return_and_reroute_last_seat_in_one_commit(self):
+        self.start(2, mode="mixed")
+        self.plan[0]["executor"] = "worker"
+        self.publish()
+        self.worker()
+        self.submit("build", proof("核对首轮输出和输入数据"))
+        self.f.session = self.lead
+        before = self.status()
+        self.verdict(decision="return", ok=False)
+        bad = self.route_file([dict(task="build", executor="lead", depends_on=["build"])])
+        opts = ["--decision", "return", "--reason", "需要增加对边界值的独立检查", "--changes"]
+        self.lead_action("review", "build", *opts, bad, ok=False)
+        self.assertEqual(before, self.status())
+        self.lead_action("review", "build", *opts, self.route_file([dict(task="build", executor="lead")]))
+        self.lead_action("start-local")
+        self.submit("build", proof("重新验收边界输入输出"))
+        self.submit("lead", proof("逐项复验最终交付内容"))
+        self.assertEqual(2, self.status()["session_count"])
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_waypoint_delivery_exhaustion_and_local_retry(self):
+        self.start(2, mode="mixed")
+        self.plan[0]["executor"] = "worker"
+        self.publish()
+        self.assign()
+        opts = ["--reason", "已确认目标未绑定且没有写入"]
+        self.lead_action("requeue", "build", *opts)
+        self.assign()
+        self.lead_action("requeue", "build", *opts, ok=False)
+        self.lead_action("requeue", "build", *opts, "--changes",
+                         self.route_file([dict(task="build", executor="lead")]))
+        self.assertEqual(0, self.info()["dispatch_remaining"])
+        self.lead_action("start-local")
+        self.submit("build", proof("主会话核实预留失败后的结果"))
+        self.submit("lead", proof("复验环境暂时不可用", status="not_run"))
+        self.lead_action("requeue", "lead", "--reason", "已确认验收环境恢复可用")
+        self.submit("lead", proof("重新核实正式交付文件内容"))
+        self.assertEqual(1, self.status()["session_count"])
+
+    def test_waypoint_context_inherits_decisions_and_only_relevant_ancestors(self):
+        self.start()
+        self.run_task("checkpoint", "--task", "lead", "--next-step", "检查上游",
+                      "--decision", "依据样本采用逐行比对", "--evidence", json.dumps([proof("已确认输入按行组织")]))
+        self.plan += [dict(self.plan[0], id="child", depends_on=["build"]), dict(self.plan[0], id="peer")]
+        self.publish()
+        self.worker()
+        self.submit("build", proof("核实上游行号输出格式"))
+        self.f.session = self.lead
+        self.verdict()
+        self.worker("child")
+        self.checkpoint("child", "子项已对照上游字段")
+        before = self.status()
+        data = self.env.mission("context", "--task", "child")
+        self.assertEqual(["lead", "build", "child"], [r["id"] for r in data["records"]])
+        self.assertEqual("依据样本采用逐行比对", data["records"][0]["milestones"][0]["decision"])
+        self.assertEqual("核实新的验收依据", data["records"][-1]["next_step"])
+        self.assertNotIn(self.assignment, str(data))
+        self.assertEqual(before, self.status())
+        self.env.mission("context", "--task", "peer", ok=False)
+        self.f.session = str(uuid4())
+        self.env.mission("context", "--task", "child", ok=False)
+
+    def reshape(self, keys, parts, ok=True):
+        return self.run_task("reshape", "--spec", self.route_file(dict(replace=keys, parts=parts)),
+                             "--reason", "根据核实的交付范围调整粒度", "--revision", self.info()["revision"], ok=ok)
+
+    def test_waypoint_split_merge_inherits_edges_and_keeps_every_criterion(self):
+        self.start(1, mode="local")
+        self.plan = [dict(self.plan[0], id="side"), dict(self.plan[0], id="root"),
+                     dict(self.plan[0], acceptance=["[test] 正常检查", "[test] 边界检查"], depends_on=["root"]),
+                     dict(self.plan[0], id="tail", depends_on=["build"])]
+        self.publish()
+        self.assertEqual("root", self.info()["schedule"][0]["task"])
+        parts = [dict(id=name, title=name, items=[["build", n]], requirements=[1])
+                 for n, name in enumerate(["normal", "edge"], 1)]
+        before = self.status()
+        for invalid in (parts[:1], [parts[0], dict(parts[1], items=parts[0]["items"])]):
+            self.reshape(["build"], invalid, ok=False)
+            self.assertEqual(before, self.status())
+        self.reshape(["build"], parts)
+        self.assertEqual(["normal", "edge"], self.info()["waiting_on"]["tail"])
+        self.reshape(["normal", "edge"], [dict(id="combined", title="合并验证", requirements=[1],
+                                               items=[["normal", 1], ["edge", 1]])])
+        self.assertEqual({"tail": ["combined"], "combined": ["root"]}, self.info()["waiting_on"])
+        self.assertEqual(self.plan[2]["acceptance"], self.status()["task_list"][3]["acceptance"])
+        self.lead_action("start-local", "root")
+        self.reshape(["combined"], parts, ok=False)
+
+    def test_waypoint_batch_inspection_is_atomic_and_can_reroute(self):
+        self.start(3, mode="mixed")
+        self.plan[0]["executor"] = "worker"
+        self.plan.append(dict(self.plan[0], id="other"))
+        self.publish()
+        self.worker()
+        self.submit("build", proof("核验首份提交的文件"))
+        self.f.session = self.lead
+        self.ticket.write_text(uuid4().hex, encoding="ascii")
+        self.assignment = self.lead_action("assign", "other", "--token-file", str(self.ticket),
+                                           "--defer-review")["assignment"]
+        self.f.session = str(uuid4())
+        self.bind("other")
+        self.submit("other", proof("核对第二份结果的内容"))
+        self.f.session = self.lead
+        before = self.status()
+        rows = [dict(task="build", decision="accept", reason="独立核实首份交付文件"),
+                dict(task="other", decision="return", reason="第二项需再核实边界情况")]
+        revision = self.info()["revision"]
+        def batch(data, *args, ok=False):
+            return self.run_task("review-batch", "--verdicts", self.route_file(data),
+                                 "--revision", revision, *args, ok=ok)
+        batch(rows)
+        batch([rows[0], rows[0]])
+        self.assertEqual(before, self.status())
+        file = self.f.home / "local.json"
+        file.write_text(json.dumps([dict(task="other", executor="lead")]), encoding="utf8")
+        batch(rows, "--changes", str(file), ok=True)
+        batch(rows)
+        self.assertEqual(["other"], self.info()["ready_tasks"])
+        self.assertEqual("completed", self.status()["task_list"][1]["status"])
+        self.lead_action("start-local", "other")
+        self.submit("other", proof("独立重做边界条件验收"))
+        self.submit("lead", proof("最终核对两份结果及其关联"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def parallel_group(self, *, reserve_last=False, seats=6, desktop=False):
+        if desktop:
+            self.db = self.history()
+            self.add_input(self.db, "核对离线输入")
+        self.start(seats, "[review] 核对离线输入", mode="mixed")
+        if desktop:
+            self.classify("lead", [1])
+        self.artifact = self.env.project / "input.txt"
+        self.artifact.write_text("v1", encoding="utf8")
+        self.plan = [dict(id=k, title=k, executor=worker, requirements=[1],
+                          acceptance=["[review] 核对输入和界面"], watch=["input.txt"])
+                     for k, worker in (("build", "worker"), ("other", "worker"), ("local", "lead"))]
+        self.publish()
+        sessions = []
+        for name in ("build", "other"):
+            self.f.session = self.lead
+            self.ticket.write_text(uuid4().hex, encoding="ascii")
+            self.assignment = self.lead_action("assign", name, "--token-file", str(self.ticket),
+                                               "--parallel-read")["assignment"]
+            if reserve_last and name == "other":
+                break
+            self.f.session = str(uuid4())
+            self.bind(name)
+            sessions.append(self.f.session)
+        return sessions
+
+    def test_waypoint_parallel_readers_exclude_writer_and_collect_concurrent_results(self):
+        sessions = self.parallel_group()
+        for session, name in zip(sessions, ("build", "other")):
+            self.f.session = session
+            view = self.env.mission("brief")
+            self.assertEqual(("execute_read_only", name), (view["next_action"], view["task"]))
+            self.assertEqual(2, len(view["readers"]))
+        self.f.session = self.lead
+        self.lead_action("start-local", "local", ok=False)
+        # Supply a separate CODEX_THREAD_ID to each packaged process.
+        def submit_one(pair):
+            env = test_bounded.Bounded()
+            env.f = test_bounded.hooks.Hooks()
+            env.f.home, env.f.cwd, env.f.session = self.f.home, self.f.cwd, pair[1]
+            env.project, env.script = self.env.project, self.env.script
+            return env.mission("complete", "--task", pair[0], "--summary", "逐项输出已核实",
+                               "--evidence", json.dumps([proof("只读核实实际字段" + pair[0], scope="review")]))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertTrue(all(v["ok"] for v in pool.map(submit_one, zip(("build", "other"), sessions))))
+        self.assertEqual(["build", "other"], self.info()["submitted_tasks"])
+        self.assertEqual([], self.info()["readers"])
+        self.verdict()
+        self.verdict("other")
+        self.lead_action("start-local", "local")
+        self.submit("local", proof("主会话对照本地字段", scope="review"))
+        self.submit("lead", proof("独立比较全部输入和检查结论", scope="review"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_waypoint_reader_failure_drains_peers_and_preserves_both_failures(self):
+        first, second = self.parallel_group()
+        self.f.session = first
+        self.submit("build", proof("当前审查缺少对照样本", scope="review", status="not_run"))
+        self.f.session = second
+        self.assertEqual("release", self.env.mission("brief")["next_action"])
+        self.submit("other", proof("试图跳过停止条件继续", scope="review"), ok=False)
+        self.lead_action("release", "other", "--reason", "已停止，等待复核其他分支",
+                         "--next-step", "请核实另一项中断的依据")
+        self.f.session = self.lead
+        self.assertEqual("blocked", self.status()["status"])
+        self.lead_action("defer", "build", "--reason", "已停止且核实只影响部分审查")
+        self.assertEqual("blocked", self.status()["status"])
+        self.lead_action("defer", "other", "--reason", "已停止且核实只影响另一分支")
+        self.assertEqual("dispatch", self.info()["phase"])
+
+    def test_waypoint_changed_file_rejected_during_parallel_review(self):
+        first, second = self.parallel_group()
+        self.artifact.write_text("v2", encoding="utf8")
+        for name, session in zip(("build", "other"), (first, second)):
+            self.f.session = session
+            self.submit(name, proof("核实更改后的文件证据", scope="review"), ok=False)
+        self.assertEqual(2, len(self.info()["readers"]))
+
+    def test_waypoint_file_drift_without_git_and_reused_final_verdict(self):
+        file = self.env.project / "result.txt"
+        file.write_text("original", encoding="utf8")
+        self.start()
+        self.plan[0]["watch"] = ["result.txt"]
+        self.publish()
+        self.worker()
+        self.submit("build", proof("独立比较本次版本与期望"))
+        self.f.session = self.lead
+        file.write_text("changed", encoding="utf8")
+        self.verdict(ok=False)
+        file.write_text("original", encoding="utf8")
+        self.verdict()
+        self.submit("lead", proof("逐项检查工作区实际变更与测试日志"), ok=False)
+        file.write_text("changed", encoding="utf8")
+        self.submit("lead", proof("最后复验实际交付文件"), ok=False)
+        self.verdict(decision="return")
+        self.worker()
+        self.submit("build", proof("复验变更后文件实际内容"))
+        self.f.session = self.lead
+        self.verdict(ok=False)  # The pre-change verdict is no longer independent evidence.
+        self.lead_action("review", "build", "--decision", "accept", "--reason", "第二次重读文件并核对变化后的内容")
+        self.submit("lead", proof("独立比较本次版本与期望"), ok=False)
+        self.submit("lead", proof("核对当前文件、要求和变更原因"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_waypoint_watch_cannot_escape_or_use_non_review_parallel(self):
+        self.start()
+        for names in ([], ["../private"], ["a", "a"], ["C:/notes"], [".git/config"]):
+            self.plan[0]["watch"] = names
+            self.publish(ok=False)
+        self.plan[0]["watch"] = ["report"]
+        self.publish()
+        self.ticket.write_text(uuid4().hex, encoding="ascii")
+        self.lead_action("assign", "build", "--token-file", str(self.ticket), "--parallel-read", ok=False)
+        self.assertEqual("dispatch", self.info()["phase"])
+
+    def test_stress_second_reader_interrupted_and_reclaimed_without_losing_the_first(self):
+        first, second = self.parallel_group(desktop=True)
+        self.db.executemany("INSERT INTO thread_turns VALUES(?,?,?,?)", [
+            (first, str(uuid4()), "inProgress", 2), (second, str(uuid4()), "interrupted", 3)])
+        self.db.commit()
+        self.f.session = self.lead
+        view = self.env.mission("brief", "--wait", "1")
+        self.assertEqual(("inspect_worker", "other", "interrupted", "not_waiting"),
+                         (view["next_action"], view["task"], view["worker_turn"], view["wait_reason"]))
+        self.assertEqual(second, view["links"]["worker"].split("/")[-1])
+        self.lead_action("release", "other", "--previous-session", second, "--force",
+                         "--reason", "已核实第二位审查者意外停止", "--next-step", "核查审查中断前的记录")
+        self.assertEqual("drain_readers", self.env.mission("brief")["next_action"])
+        self.f.session = first
+        self.assertEqual("release", self.env.mission("brief")["next_action"])
+        self.lead_action("release", "build", "--reason", "另一分支中止后已停止审查",
+                         "--next-step", "核对离线输入的现有记录")
+        self.assertEqual(["build", "other"], self.info()["blocked_tasks"])
+
+    def test_stress_revoke_unbound_reader_with_active_peer_and_new_input(self):
+        first, = self.parallel_group(reserve_last=True, desktop=True)
+        self.add_input(self.db, "增加新的核对条件")
+        before = self.status()
+        self.classify("lead", [1], ok=False)
+        self.assertEqual(before, self.status())
+        self.assertEqual("inspect_delivery", self.env.mission("brief")["next_action"])
+        self.lead_action("requeue", "other", "--reason", "已确认预留未绑定，停止旧派发")
+        self.assertEqual("execution", self.info()["phase"])
+        self.lead_action("start-local", "local", ok=False)
+        self.f.session = str(uuid4())
+        self.bind("other", ok=False)
+        self.f.session = first
+        self.lead_action("release", "build", "--reason", "新增要求影响其他分支",
+                         "--next-step", "请主会话对照新增要求调整计划")
+        self.f.session = self.lead
+        self.lead_action("defer", "build", "--reason", "已核实停写，等新增条件复核")
+        self.classify("lead", [2], [dict(task="other", text="[review] 增加新条件")])
+        self.assertEqual([1, 2], self.status()["task_list"][2]["requirements"])
+
+    def test_stress_handoff_receipt_survives_peer_failure_only_to_release(self):
+        first, second = self.parallel_group()
+        self.f.session = first
+        self.checkpoint("build", "核对首个只读审查输入", "review")
+        marker = self.run_task("handoff", "--task", "build")["marker"]
+        note = self.f.home / "reader.md"
+        note.write_text("\n".join("- " + k + "　保留原有依据" + (marker if k == "下一步" else "")
+                                  for k in hooks.FIELDS + hooks.CONTEXT_FIELDS), encoding="utf8")
+        saved = self.f.relay("save", "--summary", str(note), "--repo", self.env.project.name)
+        guard = ("--file", saved["file"], "--sha256", saved["sha256"])
+        self.f.session = second
+        self.run_task("handoff", "--task", "other", ok=False)
+        self.submit("other", proof("第二分支的样本缺失", scope="review", status="failed"))
+        ref = dict(id="review-run", repo=self.env.project.name)
+        progress = mission.progress(self.f.home, self.f.cwd, first, ref)
+        self.assertEqual(("handoff_pending", marker), (progress["reason"], progress.get("marker")))
+        self.f.session = str(uuid4())
+        self.run_task("resume", "--task", "build", *guard, ok=False)
+        self.f.relay("check", *guard, "--claim")
+        self.run_task("resume", "--task", "build", *guard)
+        self.assertEqual("release", self.env.mission("brief")["next_action"])
+        self.submit("build", proof("不能用接手绕过同组阻塞", scope="review"), ok=False)
+        self.lead_action("release", "build", "--reason", "已核实同组样本异常并停写",
+                         "--next-step", "交回由主会话复核两个分支")
+        self.assertEqual("blocked", self.status()["status"])
+        self.assertEqual(4, self.status()["session_count"])
+
+    def test_stress_deep_graph_and_cycle_detection_are_not_recursion_bound(self):
+        self.start(1, mode="local")
+        self.plan = [dict(self.plan[0], id=f"n{i}", depends_on=[f"n{i-1}"] if i else [])
+                     for i in reversed(range(1200))]
+        self.plan += [dict(self.plan[0], id=f"side{i}", depends_on=["n0"]) for i in range(20)]
+        self.plan.append(dict(self.plan[0], id="join", depends_on=[f"side{i}" for i in range(20)]))
+        self.publish()
+        info = self.info()
+        top = info["schedule"][0]
+        self.assertEqual(("n0", 1200, 21), (top["task"], top["depth"], len(top["unlocks"])))
+        error = self.revise([dict(task="n0", depends_on=["join"])], ok=False)
+        self.assertIn("循环", error["reason"])
+        self.assertEqual(info["revision"], self.info()["revision"])
+        self.lead_action("start-local", "n0")
+        self.submit("n0", proof("首项输入字段逐一核对通过"))
+        self.assertEqual("n1", self.info()["schedule"][0]["task"])
+
+    def test_stress_twelve_handoffs_keep_context_and_last_seat_for_verification(self):
+        self.f.relay("config", "--auto-handoff", "project")
+        self.start(13, mode="local")
+        self.run_task("checkpoint", "--task", "lead", "--next-step", "核实输出定义",
+                      "--decision", "逐项比对，防止遗漏边界字段", "--evidence", json.dumps([proof("已核实输入约定")]))
+        for i in range(6):
+            self.lead = self.relay_once("lead", f"核实第{i+1}组原始要求与限制")
+        self.publish()
+        self.lead_action("start-local")
+        for i in range(6):
+            self.lead = self.relay_once("build", f"核实第{i+1}组输出字段和实际内容")
+        context = self.env.mission("context", "--task", "build")
+        lead, task = context["records"]
+        self.assertEqual("逐项比对，防止遗漏边界字段", lead["milestones"][0]["decision"])
+        self.assertEqual([7, 6], [len(r["milestones"]) for r in (lead, task)])
+        self.assertEqual("核实新的验收依据", task["next_step"])
+        self.assertEqual({"1": "[test] 核实输出"}, context["requirements"])
+        self.assertEqual(0, context["budget"]["remaining"])
+        self.assertEqual(13, len(context["coordination"]["sessions"]))
+        self.assertEqual(1, task["attempts"])
+        self.checkpoint("build", "已完成最后一项边界条件核对")
+        self.run_task("handoff", "--task", "build", ok=False)
+        self.submit("build", proof("汇总六组输出与原始字段的差异"))
+        self.submit("lead", proof("主会话重新比对所有输入和交付文件"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_stress_budget_drain_cancels_last_reservation_and_keeps_failed_peer(self):
+        first, = self.parallel_group(reserve_last=True, seats=3)
+        self.lead_action("requeue", "other", "--reason", "首次派发未绑定且已停止")
+        self.ticket.write_text(uuid4().hex, encoding="ascii")
+        self.assignment = self.lead_action("assign", "other", "--token-file", str(self.ticket),
+                                           "--parallel-read")["assignment"]
+        self.f.session = first
+        self.submit("build", proof("缺少所需原始样本记录", scope="review", status="failed"))
+        self.f.session = self.lead
+        before = self.status()
+        self.assertEqual(0, before["coordination"]["dispatch_remaining"])
+        self.lead_action("requeue", "other", "--reason", "派发已核实没有接手", ok=False)
+        self.assertEqual(before, self.status())
+        self.lead_action("requeue", "other", "--reason", "已核实无人绑定，改由主会话负责",
+                         "--changes", self.route_file([dict(task="other", executor="lead")]))
+        self.assertEqual("blocked", self.status()["status"])
+        self.f.session = str(uuid4())
+        self.bind("other", ok=False)
+        self.f.session = self.lead
+        self.lead_action("start-local", "other", ok=False)
+        self.lead_action("requeue", "build", "--reason", "补齐样本并由主会话复查",
+                         "--changes", self.route_file([dict(task="build", executor="lead")]))
+        for name in ("build", "other", "local"):
+            self.lead_action("start-local", name)
+            self.submit(name, proof("核对补齐的样本记录" + name, scope="review"))
+        self.submit("lead", proof("复查三份证据与原始任务的对应关系", scope="review"))
+        status = self.status()
+        self.assertEqual("failed", status["task_list"][1]["history"][0]["result"]["evidence"][0]["status"])
+        self.assertTrue(status["coverage"]["complete"])
+
+    def test_stress_schema_three_no_rewrite_then_watch_upgrade_and_future_refusal(self):
+        db = self.enroll_lead()
+        path = Path(self.status()["file"])
+        before = path.read_bytes()
+        self.assertEqual(3, json.loads(before)["schema"])
+        self.env.mission("context", "--task", "lead")
+        self.env.mission("brief")
+        self.assertEqual(before, path.read_bytes())
+        self.add_input(db, "追加离线产物核对")
+        self.apply_input([2], [dict(task="report", text="[test] 验收离线产物")],
+                         [dict(id="report", title="检查产物", after="build", watch=["report.txt"])])
+        self.assertEqual(4, mission._read(path)["schema"])
+        self.assertEqual(["report.txt"], self.status()["task_list"][-1]["watch"])
+        data = mission._read(path)
+        data["schema"] = 99
+        path.write_text(json.dumps(data), encoding="utf8")
+        before = path.read_bytes()
+        self.run_task("status", "--verbose", ok=False)
+        self.env.mission("context", "--task", "lead", ok=False)
+        self.assertEqual(before, path.read_bytes())
+
+    def test_stress_failed_reader_cannot_be_bypassed_by_withdrawing_during_reconcile(self):
+        first, = self.parallel_group(reserve_last=True, desktop=True)
+        self.f.session = first
+        self.submit("build", proof("首组输入不符合审查条件", scope="review", status="failed"))
+        self.f.session = self.lead
+        self.add_input(self.db, "新的说明要求")
+        before = self.status()
+        self.classify("lead", [1], ok=False)
+        self.assertEqual(before, self.status())
+        self.lead_action("requeue", "other", "--reason", "已核实预留未绑定且停写")
+        self.assertEqual("blocked", self.status()["status"])
+        self.lead_action("start-local", "local", ok=False)
+
+    def test_stress_review_does_not_recycle_worker_progress_or_archived_verdicts(self):
+        self.start()
+        self.publish()
+        self.worker()
+        self.checkpoint("build", "核对第一轮文件和结果字段")
+        self.submit("build", proof("首次逐一比对文件所有字段"))
+        self.f.session = self.lead
+        self.lead_action("review", "build", "--decision", "accept", "--reason", "核对第一轮文件和结果字段",
+                         ok=False)
+        self.lead_action("review", "build", "--decision", "accept", "--reason", "第一轮主会话复查文件的记录")
+        self.verdict(decision="return")
+        self.worker()
+        self.submit("build", proof("核对第一轮文件和结果字段"), ok=False)
+        self.submit("build", proof("依据更新的输入重试并通过"))
+        self.f.session = self.lead
+        self.verdict()
+        for copied in ("第一轮主会话复查文件的记录", "核对第一轮文件和结果字段", "依据更新的输入重试并通过"):
+            self.submit("lead", proof(copied), ok=False)
+        self.submit("lead", proof("独立重新抽查最终交付的文件"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+
     def test_multi_parent_addition_and_suspended_input(self):
         db = self.history()
         self.add_input(db, "主会话核实两个独立分支")

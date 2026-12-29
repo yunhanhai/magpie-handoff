@@ -38,6 +38,50 @@ def dependencies(state):
             for t in state["tasks"] if t["status"] == "pending"}
 
 
+def graph_depths(deps):
+    """Peel leaves first. Validation and scheduling must also work on deep plans."""
+    children = {key: [] for key in deps}
+    for key, parents in deps.items():
+        for parent in parents:
+            if parent in children:
+                children[parent].append(key)
+    counts = {key: len(items) for key, items in children.items()}
+    leaves = [key for key, count in counts.items() if not count]
+    depths = dict.fromkeys(deps, 1)
+    while leaves:
+        key = leaves.pop()
+        for parent in deps[key]:
+            if parent in counts:
+                depths[parent] = max(depths[parent], depths[key] + 1)
+                counts[parent] -= 1
+                if not counts[parent]:
+                    leaves.append(parent)
+    if any(counts.values()):
+        raise ValueError("任务依赖存在循环")
+    return depths, children
+
+
+def schedule(deps):
+    """Prefer work that unlocks a longer chain. Preserve authored order for ties."""
+    depths, children = graph_depths(deps)
+    ready = [dict(task=k, depth=depths[k], unlocks=[c for c in children[k] if deps[c] == [k]])
+             for k, parents in deps.items() if not parents]
+    return sorted(ready, key=lambda item: (-item["depth"], -len(item["unlocks"])))
+
+
+def readers(state):
+    return [t for t in state["tasks"][1:] if t["status"] in ("reserved", "in_progress")
+            and t.get("assignment", {}).get("read_only")]
+
+
+def sync_lead(state):
+    """Keep the lead parked until all concurrent readers have relinquished their grants."""
+    busy = any(t["status"] in ("reserved", "in_progress") for t in state["tasks"][1:])
+    state["tasks"][0]["status"] = "waiting" if busy else "in_progress"
+    stopped = any(t["status"] == "blocked" for t in state["tasks"][1:])
+    state["status"] = "blocked" if stopped and not busy else "active"
+
+
 def active_local(state):
     return next((t for t in state["tasks"][1:] if local(t) and t["status"] == "in_progress"), None)
 
@@ -105,6 +149,13 @@ def check_budget(state, extra=0):
         raise ValueError("剩余派发次数无法覆盖待执行项，保留原记录等待复核")
 
 
+def budget(state):
+    seats = state["max_sessions"] - state["session_count"]
+    reserved = reserved_seats(state)
+    return dict(remaining=seats, reserved=reserved, handoff_slots=max(0, seats - reserved),
+                dispatch_remaining=state["max_sessions"] - state["dispatch_count"])
+
+
 def enroll(state, task, session):
     sessions = state["coordination"]["sessions"]
     if session in sessions:
@@ -112,16 +163,23 @@ def enroll(state, task, session):
     sessions[session] = task["id"]
 
 
-def details(state, next_task, review=None, worker_turn=None):
+def details(state, next_task, review=None, worker_turns=None):
     lead, *workers = state["tasks"]
     coord = state["coordination"]
-    current = next((t for status in ("reserved", "in_progress", "blocked", "submitted")
-                    for t in workers if t["status"] == status), None)
+    turns = worker_turns or {}
+    current = next((t for t in workers if turns.get(t["id"]) in ENDED_TURNS), None)
+    if not current:
+        current = next((t for status in ("reserved", "in_progress", "blocked", "submitted")
+                        for t in workers if t["status"] == status), None)
+    worker_turn = turns.get(current["id"]) if current else None
     stage = phase(state)
     deps = dependencies(state)
     ready = [key for key, missing in deps.items() if not missing]
     start = "start_local" if next_task and local(next_task) else "assign"
     transferring = next((t["id"] for t in state["tasks"] if t.get("pending_handoff")), None)
+    group = readers(state)
+    participants = [dict(task=t["id"], session=t["owner_session"], status=t["status"], turn=turns.get(t["id"]),
+                         transferring=bool(t.get("pending_handoff"))) for t in group]
     action = {"analysis": "continue_analysis", "dispatch": start, "execution": "wait",
               "local": "execute", "waiting": "inspect_deferred",
               "review": "review", "final": "verify", "blocked": "inspect"}.get(stage)
@@ -129,19 +187,25 @@ def details(state, next_task, review=None, worker_turn=None):
         action = "resume" if stage not in ("paused", "stopped", "blocked") else None
     elif stage == "execution" and worker_turn in ENDED_TURNS:
         action = "inspect_worker"
+    elif stage == "execution" and group and any(t["status"] == "blocked" for t in workers):
+        action = "drain_readers"
     elif stage == "blocked" and current and (current.get("result") or {}).get("interruption"):
         action = "inspect_return"
     elif review and review.get("removed"):
         action = "inspect" if stage not in ("paused", "stopped", "completed") else None
     elif review and review.get("pending") and stage == "execution" and current and current["status"] == "reserved":
-        action = "lead_reconcile"
+        action = "inspect_delivery" if len(group) > 1 else "lead_reconcile"
     elif current and current["status"] == "reserved" and stage == "execution":
         action = "bind"
     elif review and (review.get("pending") or review.get("unmapped") or review.get("removed")):
         if stage in ("analysis", "dispatch", "execution", "review", "final", "local", "waiting"):
             action = "reconcile"
     result = dict(phase=stage, mode=mode(state), lead=lead["owner_session"], origin=coord["origin"],
-                  ready_tasks=ready, waiting_on={key: value for key, value in deps.items() if value},
+                  readers=participants, blocked_tasks=[t["id"] for t in workers if t["status"] == "blocked"],
+                  results=[dict(task=t["id"], status=t["status"], attempt=t["attempts"], session=t["owner_session"])
+                           for t in workers if t["status"] in ("submitted", "completed", "blocked", "deferred")],
+                  ready_tasks=ready, schedule=schedule(deps),
+                  waiting_on={key: value for key, value in deps.items() if value},
                   submitted_tasks=[t["id"] for t in workers if t["status"] == "submitted"],
                   deferred_tasks=[t["id"] for t in workers if t["status"] == "deferred"],
                   reserved_seats=reserved_seats(state), dispatch_remaining=state["max_sessions"] - state["dispatch_count"],
@@ -174,11 +238,14 @@ def check_plan(tasks, labels, scope):
         raise ValueError(f"计划缺少原始需求 {missing}")
 
 
-def brief(state, session, next_task, review, expired, coverage, worker_turn=None):
+def brief(state, session, next_task, review, expired, coverage, worker_turns=None):
     """Compact, non-authoritative view for the current thread. No prompt or ticket data."""
-    info = details(state, next_task, review, worker_turn)
+    info = details(state, next_task, review, worker_turns)
     lead, worker = info["lead"], info["worker"]
     stage, task, handoff = info["phase"], info["task"], info["handoff_task"]
+    mine = next((r for r in info["readers"] if session and r["session"] == session), None)
+    if mine:
+        worker, task = session, mine["task"]
     role = "lead" if session == lead else "worker" if worker and session == worker else (
         "previous" if session in state["coordination"]["sessions"] else "observer")
     action = "read_only"
@@ -190,23 +257,26 @@ def brief(state, session, next_task, review, expired, coverage, worker_turn=None
             action = "wait_for_takeover" if stage == "execution" else "read_only"
         elif stage != "execution":
             action = info["next_action"]
+        elif info["next_action"] == "drain_readers":
+            action = "drain_readers"
         elif worker:
             action = "inspect_worker" if info["next_action"] == "inspect_worker" else "wait_for_worker"
-        elif info["next_action"] in ("lead_reconcile", "inspect"):
+        elif info["next_action"] in ("lead_reconcile", "inspect", "inspect_delivery"):
             action = info["next_action"]
         else:
             action = "inspect_delivery" if expired else "wait_for_binding"
+    elif mine and active and not mine["transferring"]:
+        action = ("release" if info["blocked_tasks"] else "inspect" if review.get("removed") else
+                  "reconcile" if review["pending"] else "execute_read_only")
     elif role == "worker" and active and stage == "execution" and not handoff:
         action = "execute" if info["next_action"] == "wait" else info["next_action"]
-    seats = state["max_sessions"] - state["session_count"]
     return dict(ok=True, id=state["id"], role=role, phase=stage, mode=info["mode"], next_action=action,
-                ready_tasks=info["ready_tasks"], waiting_on=info["waiting_on"],
+                readers=info["readers"], results=info["results"], blocked_tasks=info["blocked_tasks"],
+                ready_tasks=info["ready_tasks"], schedule=info["schedule"], waiting_on=info["waiting_on"],
                 submitted_tasks=info["submitted_tasks"], deferred_tasks=info["deferred_tasks"],
                 task=task or info["next_task"], handoff_task=handoff, reservation_expired=expired,
-                worker_turn=worker_turn,
-                budget=dict(remaining=seats, reserved=info["reserved_seats"],
-                            handoff_slots=max(0, seats-info["reserved_seats"]),
-                            dispatch_remaining=info["dispatch_remaining"]),
+                worker_turn=mine["turn"] if mine else info["worker_turn"],
+                budget=budget(state),
                 sources=dict(mode=review["mode"], pending=len(review["pending"]),
                              removed=len(review.get("removed", [])), unmapped=review.get("unmapped", [])),
                 links={key: "codex://threads/" + value for key, value in
@@ -222,6 +292,21 @@ def normalized(text):
     return re.sub(r"\s+", "", text).casefold()
 
 
+def previous_observations(task, include_current=False):
+    """Keep retired attempts and intermediate findings out of independent verdicts."""
+    seen = set()
+    for point in task.get("checkpoints", []):
+        if include_current or point["attempt"] != task["attempts"]:
+            seen.update(normalized(p["value"]) for p in point["evidence"])
+    for record in [*task.get("history", []), *([task] if include_current else [])]:
+        if record.get("review"):
+            seen.add(normalized(record["review"]["reason"]))
+        if record.get("result"):
+            seen.add(normalized(record["result"]["summary"]))
+            seen.update(normalized(p["value"]) for p in record["result"]["evidence"])
+    return seen
+
+
 def check_proofs(state, task, evidence):
     lead = task is state["tasks"][0]
     analysis = mode(state) == "analysis-only" and phase(state) == "analysis"
@@ -233,8 +318,11 @@ def check_proofs(state, task, evidence):
     covered = set()
     seen = {normalized(e["value"]) for t in state["tasks"] if t["status"] in ("completed", "submitted")
             for e in t["result"]["evidence"]}
-    seen.update(normalized(e["value"]) for old in task.get("history", [])
-                for e in (old.get("result") or {}).get("evidence", []) if e["status"] == "passed")
+    seen.update(previous_observations(task))
+    if lead:
+        for item in state["tasks"][1:]:
+            seen.update(previous_observations(item, include_current=True))
+    seen.update(normalized(text) for text in task["acceptance"])
     for proof in evidence:
         ids = proof.get("requirements", [])
         value = normalized(proof["value"])
@@ -248,8 +336,8 @@ def check_proofs(state, task, evidence):
         raise ValueError(f"缺少分配的需求证据 {sorted(required - covered)}")
 
 
-def park(state, task, session, token, prompt, git, now, assignment):
-    lead = require_lead(state, session, "dispatch", "review")
+def park(state, task, session, token, prompt, git, now, assignment, read_only=False):
+    lead = require_lead(state, session, "dispatch", "review", *(["execution"] if read_only else []))
     if state["dispatch_count"] >= state["max_sessions"]:
         raise ValueError("派发次数已达上限，请人工复核")
     fingerprint = hashlib.sha256(token.encode()).hexdigest()
@@ -259,6 +347,8 @@ def park(state, task, session, token, prompt, git, now, assignment):
     used.append(fingerprint)
     task.update(status="reserved", reserved_at=now, reservation=fingerprint,
                 assignment=dict(id=assignment, issuer=session, prompt=hashlib.sha256(prompt.encode()).hexdigest(), git=git))
+    if read_only:
+        task["assignment"]["read_only"] = True
     lead["status"] = "waiting"
     state["dispatch_count"] += 1
 
@@ -294,6 +384,7 @@ def reset_attempt(state, task, reason):
         started_at=task["started_at"], completed_at=task["completed_at"]))
     task.pop("assignment", None)
     task.pop("submitted_git", None)
+    task.pop("verified_files", None)
     task.update(status="pending", feedback=reason, owner_session=None, result=None,
                 started_at=None, completed_at=None, reserved_at=None, reservation=None)
 
@@ -301,7 +392,8 @@ def reset_attempt(state, task, reason):
 def withdraw_pending(state, lead):
     """Withdraw only the unbound grant in the transaction that reconciles new input."""
     reserved = [t for t in state["tasks"][1:] if t["status"] == "reserved"]
-    if len(reserved) != 1 or lead["status"] != "waiting":
+    if (len(reserved) != 1 or lead["status"] != "waiting"
+            or any(t["status"] in ("in_progress", "blocked") for t in state["tasks"][1:])):
         raise ValueError("执行会话已绑定或预留失效，请刷新状态")
     task = reserved[0]
     assignment = task["assignment"]["id"]
@@ -326,12 +418,6 @@ def reopen_branches(state, reasons):
             reset_attempt(state, item, reason)
     state["failure_count"] += 1
     return sorted(affected)
-
-
-def return_work(state, task, reason):
-    affected = reopen_branches(state, {task["id"]: reason})
-    check_budget(state)
-    return affected
 
 
 def change_plan(state, changes):

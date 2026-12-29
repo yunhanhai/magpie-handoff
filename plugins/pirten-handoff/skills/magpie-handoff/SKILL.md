@@ -113,14 +113,14 @@ Hook 的继续提醒模式可用 `relay.py config --continue-mode off|user|norma
 - `analysis-only` 只交付分析、方案或审查。用 [review] 列出要求，阶段和最终证据的 scope 均为 review。分析可跨会话。完成后直接按终验规则提交 lead，不发布实施计划，不派发，不能替代实施或正式验收。
 - `local` 主会话自办计划中的所有步骤。可只用一个名额。
 - `mixed` 在每个任务和追加任务上明确填写 `"executor":"lead"` 或 `"executor":"worker"`。按授权划分范围，未获独立建聊授权的工作留在主会话。
-- `delegated` 仅用于用户明确要求独立执行的计划。省略模式时沿用此旧行为，分析期至少保留一个执行名额。旧 schema 2 在首次成功写入后升级为 schema 3，接续须使用新版。
+- `delegated` 仅用于用户明确要求独立执行的计划。省略模式时沿用此旧行为，分析期至少保留一个执行名额。旧 schema 2 在首次成功写入后升级为 schema 3。使用 watch 后为 schema 4，接续须使用新版。
 
 1. 首次使用 `analyze --mode <模式> --objective <目标> --requirements-file <逐行脱敏需求文件> --max-sessions <总名额>`，可指定 rounds 和 max-attempts。已认领主任务 lead，按下节逐行 reconcile。分析阶段新增要求追加到 lead。记录已查事实、决策及依据、待解问题和下一步，使用 `checkpoint --task lead --evidence-file <文件> --next-step <下一步>`，每条进展需标明 scope。未完成分析时继续分析，禁止先执行或派发。
 2. 主会话和执行会话到预警时均按下文在途移交流程，保留各自任务编号。先核实本会话有新证据并 checkpoint，再 handoff、校验保存、按原授权接续。接手后先核验回执并 resume，复读各次 checkpoint、计划结论、返工原因和最新追加。不得重建编排、重置预算或伪造进度。存在 handoff_task 时只接续登记的任务。主会话等待期间不抢占执行任务。
 3. 有实施计划且分析完成才发布。按下节计划格式，每项另加 `requirements` 数组，逐项列原始需求编号并匹配验收环境。lead 是保留编号。用 `publish --tasks <计划文件> --summary <方案及依据> --revision <coordination.revision>`。publish、start-local、assign、defer、review、requeue、recover-lead 和主任务终验每次都要从刚核对的状态取新的 `--revision`。原始输入另用 source_review.revision。变更时重新核对。
 4. dispatch 时从 ready_tasks 选一个就绪项，next_task 是默认建议。核对 waiting_on 和 executor。自办项用 `start-local --task <编号> --revision <当前值>`，进入 local 后只用本项编号登记进展、交接和 complete，接手同时继承主会话。成功后本项完成，不自审，最后仍须独立复验。独立执行项仅当用户明确要求在 App 分配独立新对话，且实际工具允许时，才用 `assign --task <编号> --token-file <App根外的一次性随机文件> --revision <当前值>`。文件用新 GUID 的 N 格式。核对 follow、项目、模型、授权和回执，按工具约束将返回的完整 prompt 原样交给一个同项目同模型的本地会话。拒绝或发送结果未知时先核对 App，不重发。预警自动交接与独立派发各自需要授权。不得把主任务交给子任务再次分配。
 5. 收到“执行独立任务”的会话先核对上述信息和预留，按提示调用 `bind`，保留原提示中的 --assignment 和 --token-file，不能从状态文件拼接新参数。绑定成功后清理该次预留文件。核对本项依赖、适用 Skills、约束、尝试、反馈、原始要求和来源。只执行当前项。每条证据有独立观察、scope、一个 covers 和至多一个 requirements，全部分配的要求须有对应证据。用 complete 回传。submitted 表示等待主会话审查，failed 或 not_run 会阻塞。回传后立即停写，禁止领取下一项或给主会话发消息。
-6. 主会话在 execution 阶段只等待和只读核对。用 App 的 wait_threads 等待已确认的目标，执行方交接后按状态中的 worker 追踪新会话。超时先看实际状态，不重复创建。会话结束本身不代表通过。执行停止且回传后，检查实际文件、测试和结果，运行 `review --task <编号> --decision accept --reason <独立复核依据> --revision <当前值>`。未通过改用 return，保留依据，核对受影响的下游任务，按剩余预算重新派发。final 阶段对原始要求逐项独立验证，按原始编号填写相同的 covers 和 requirements，用 `complete --task lead` 提交独立证据和当前 --revision，桌面来源另附 --confirm-review。复用执行方结论不能代替主会话验证。核对 coverage、豁免、未测及变更后交付。
+6. 主会话在 execution 阶段停止项目写入。仅下文的并行只读审查可增加执行者。用 App 的 wait_threads 等待已确认的目标，执行方交接后按状态中的 worker 或 readers 追踪新会话。超时先看实际状态，不重复创建。会话结束本身不代表通过。执行停止且回传后，检查实际文件、测试和结果，运行 `review --task <编号> --decision accept --reason <独立复核依据> --revision <当前值>`。未通过改用 return，保留依据，核对受影响的下游任务，按剩余预算重新派发。final 阶段对原始要求逐项独立验证，按原始编号填写相同的 covers 和 requirements，用 `complete --task lead` 提交独立证据和当前 --revision，桌面来源另附 --confirm-review。复用执行方结论不能代替主会话验证。核对 coverage、豁免、未测及变更后交付。
 7. 超过 15 分钟的派发不自动释放。确认未建聊、原执行已停写或阻断已解除后，仅主会话可按下节 requeue，已登记的移交仍须 resume。主会话异常结束且没有在途主会话移交时，先核实旧轮次、工作区、授权及无并发写入，再在新会话用 `recover-lead --previous-session <原主会话> --reason <核实依据> --revision <当前值>`。无法核实、名额不足或宿主不再调度时保留记录和明确入口。脚本不会自行建聊或唤醒已结束会话。
 
 主会话可用 `brief --wait 30` 只读等待本机编排变化，最长 120 秒。仅在等待绑定、执行或接续且无来源缺口时等待。wait_reason 为 changed 时按最新 next_action 和 worker 核对，timeout 时先查实际会话，not_waiting 时处理当前事项。不要通过重复调用消耗模型请求。worker_turn 只反映最新桌面轮次。inspect_worker 表示轮次结束但尚未交付，须核实执行方、子代理、项目和交接记录，禁止自动回收或重发。
@@ -140,6 +140,22 @@ review 阶段默认逐项检查 submitted_tasks。确认执行已停写且下一
 主会话核实权限、实际依赖和停写后，可在 dispatch、review 或 waiting 调整 pending 或 deferred 项。无新输入时用 `replan --changes <项目外JSON数组文件> --reason <具体依据> --revision <最新coordination.revision>`。有新输入时在 reconcile 文件顶层附相同的 changes 数组。示例为 `[{"task":"audit","executor":"lead","depends_on":["build","guide"]}]`。只改需要的字段。仅 mixed 可切换执行者，须符合用户授权。depends_on 替换完整依赖列表，使用展开后的任务编号，禁止去掉必需的上一轮。整批按最终图和预算核对。调整不分配会话，不重置尝试或解除搁置。重新查看 status --verbose 的 events、waiting_on、ready_tasks 和预算，仍有预留、活动执行者或移交时先走原恢复流程。
 
 coordination.reserved_seats 为在途交接、尚待独立执行的任务和未绑定预留保留名额。自办项不额外扣费。失败后重试在重排时核算。handoff_slots 只显示额外可用名额，已登记的 resume 使用保留名额。dispatch_remaining 为派发次数余量。主会话异常接管或返工前同时核对两种预算。即使使用 --force，也必须确认执行会话确已停止。查不到本机已有桌面历史中的持有者时保留原状态。
+
+### 恢复上下文与调整任务
+
+主会话用 `context --task lead` 汇总原始要求、约束、决定、预算、失败历史和后续步骤。执行者绑定或接手后用自己的任务编号，查看本项、主任务和上游记录。阶段验收通过时可给 checkpoint 加 `--decision <决定和依据>`。交接后核对当前尝试和最新来源，旧进展不能抵扣终验。
+
+从 schedule 查看就绪项的下游深度 depth 和能直接解锁的任务 unlocks。主会话可用 `reshape --spec <项目外JSON> --reason <具体依据> --revision <当前值>` 拆分或合并尚未启动、互不依赖的非重复项。文件示例为 `{"replace":["check"],"parts":[{"id":"normal","title":"常规","items":[["check",1]],"requirements":[1]},{"id":"edge","title":"边界","items":[["check",2]],"requirements":[2]}]}`。mixed 逐项补 executor。每项验收按原编号和从 1 起的序号恰好分配一次，保留全部需求、前置和下游依赖。复核新图、watch 和预算。
+
+### 并行只读审查与复验
+
+仅限已获独立建聊和并行授权、可确保执行者只读、互不依赖的审查。给所有参与项声明项目内文件列表，如 `"watch":["docs/spec.md"]`，验收均以 [review] 开头。第一项起每次 assign 都加 `--parallel-read`，上一项绑定且复核状态后才能预留下一项。禁止同时启动写任务。文件摘要检测覆盖声明的文件，无法隔离外部写入。没有只读保障时按串行执行。
+
+执行者核对 readers 和本项 next_action。execute_read_only 只允许读项目，禁止改计划。inspect_delivery 先核实未绑定预留，禁止重复派发。drain_readers 时主会话核对每个持有者、未绑定预留和 blocked_tasks，逐项收回。其他执行者停下并 release。在途项仍须凭原回执 resume，同组已阻塞时只交回。等所有人停写再处理失败。
+
+在 review 阶段可用 `review-batch --verdicts <项目外JSON数组> --revision <当前值>` 一次提交多项审查，每项含 task、decision（accept 或 return）和不同的 reason。review 退回、批量退回和 requeue 可以附 `--changes <调整数组文件>` 在同次写入中改派。并行收回未结束时只允许将本次重排项改由主会话处理，仍须等待其他执行者退出。只在授权允许的 mixed 计划中切换执行者。任何一步失败先复核原状态。
+
+普通执行项也可声明 watch。回传后若文件变化，退回上游并重新验收受影响分支。逐项核对实际产物和环境，审查和终验须有新的独立观察，禁止复用阶段记录、旧证据或审查理由。
 
 ## 持续任务编排
 
