@@ -1,10 +1,12 @@
 """Offline Desktop events and real packaged CLIs. No model or App transport."""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sqlite3
 import subprocess
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import test_bounded
@@ -1000,6 +1002,249 @@ class Coordinated(unittest.TestCase):
         db.commit()
         reclaim(True)
         self.assertEqual("dispatch", self.info()["phase"])
+
+    def test_release_detects_ended_worker_without_mutating_the_mission(self):
+        db = self.enroll_lead()
+        self.worker()
+        worker = self.f.session
+        self.f.session = self.lead
+        path = Path(self.status()["file"])
+        before = path.read_bytes()
+        for n, status in enumerate(("interrupted", "completed", "failed", "inProgress"), 2):
+            db.execute("INSERT INTO thread_turns VALUES(?,?,?,?)", (worker, str(uuid4()), status, n))
+            db.commit()
+            expected = "wait_for_worker" if status == "inProgress" else "inspect_worker"
+            view = self.env.mission("brief")
+            self.assertEqual(expected, view["next_action"])
+            self.assertEqual(status, view["worker_turn"])
+            self.assertEqual(status, self.info()["worker_turn"])
+            self.assertEqual(before, path.read_bytes())
+
+    def test_release_prevents_worker_from_replanning_sibling_or_extending_plan(self):
+        self.plan.append(dict(self.plan[0], id="other"))
+        db = self.enroll_lead()
+        self.worker()
+        worker = self.f.session
+        self.f.session = self.lead
+        self.add_input(db, "需要复查新模块的其他指标")
+        self.f.session = worker
+        before = self.status()
+        for key, extra in (("other", []), ("audit", [dict(id="audit", title="增加复查", after=None)])):
+            self.apply_input([2], [dict(task=key, text="[test] 核实另一个模块")],
+                             extra, task="build", ok=False)
+            self.assertEqual(before, self.status())
+
+    def release(self, *args, ok=True, revision=None):
+        return self.run_task("release", "--task", "build", "--reason", "已停写，需要重新核实上游范围",
+                             "--next-step", "检查旧接口与新的验收条件", "--revision",
+                             revision or self.info()["revision"], *args, ok=ok)
+
+    def test_release_preserves_pending_input_and_recovers_mixed_work_at_seat_limit(self):
+        db = self.history()
+        self.add_input(db, "处理原始任务")
+        self.start(2, mode="mixed")
+        self.classify("lead", [1])
+        self.plan[0]["executor"] = "worker"
+        self.publish()
+        self.assign()
+        self.f.session = worker = str(uuid4())
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'inProgress',1)", (worker, self.turn))
+        db.commit()
+        self.bind()
+        self.checkpoint("build", "核实旧接口调用的实际位置")
+        revision = self.info()["revision"]
+        self.add_input(db, "需要主会话先检查另一个文件")
+        self.release(ok=False, revision=revision)
+        self.release()
+        self.add_input(db, "已经停写后其他任务的输入")
+        self.submit("build", proof("原执行者不再拥有执行权"), ok=False)
+        self.assertEqual("read_only", self.env.mission("brief")["next_action"])
+        self.f.session = self.lead
+        before = self.status()
+        self.assertEqual(1, len(before["source_review"]["pending"]))
+        self.assertEqual("blocked", before["status"])
+        self.assertFalse(before["coverage"]["complete"])
+        self.assertEqual([], before["coverage"]["failed"])
+        view = self.env.mission("brief")
+        self.assertEqual("inspect_return", view["next_action"])
+        for private in ("旧接口", "新接口", "已停写", "原始任务", "另一个文件"):
+            self.assertNotIn(private, str(view))
+        self.verdict(ok=False)
+        self.lead_action("requeue", "build", "--reason", "现有名额不能重复派发", ok=False)
+        self.assertEqual(before, self.status())
+        self.lead_action("defer", "build", "--reason", "原执行会话已停写且只影响本项")
+        self.apply_input([2], [dict(task="audit", text="[test] 复查接口记录")],
+                         [dict(id="audit", title="核实上游", after=None, executor="lead")],
+                         [dict(task="build", executor="lead", depends_on=["audit"])])
+        self.lead_action("requeue", "build", "--reason", "复核范围，确认主会话可自行处理")
+        state = self.status()
+        self.assertEqual(["audit"], self.info()["ready_tasks"])
+        task = state["task_list"][1]
+        self.assertEqual("核实旧接口调用的实际位置", task["checkpoints"][0]["evidence"][0]["value"])
+        self.assertEqual(worker, task["history"][0]["session"])
+        note = task["history"][0]["result"]["interruption"]
+        self.assertEqual("released", note["kind"])
+        self.assertEqual("检查旧接口与新的验收条件", note["next_step"])
+        self.lead_action("start-local", "audit")
+        self.submit("audit", proof("复查上游调用记录的内容", 2))
+        self.lead_action("start-local")
+        self.submit("build", proof("核实接口修改后的输出字段"))
+        self.submit("lead", proof("独立核实接口规范和结果"), proof("再次核对变更记录的范围", 2, 2),
+                    confirm=self.status()["source_review"]["revision"])
+        self.assertTrue(self.status()["coverage"]["complete"])
+        self.assertEqual(2, self.status()["session_count"])
+        self.assertEqual(2, self.status()["task_list"][1]["attempts"])
+
+    def test_release_requires_the_current_worker_or_verified_interruption(self):
+        db = self.enroll_lead()
+        self.worker()
+        self.f.session, worker = self.lead, self.f.session
+        flags = ("--force", "--previous-session", worker)
+        before = self.status()
+        for args in ((), flags, flags[:1], flags[1:]):
+            self.release(*args, ok=False)
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'interrupted',2)", (worker, str(uuid4())))
+        db.commit()
+        self.release("--force", "--previous-session", str(uuid4()), ok=False)
+        observed = self.info()["revision"]
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'inProgress',3)", (worker, str(uuid4())))
+        db.commit()
+        self.release(*flags, revision=observed, ok=False)
+        self.assertEqual(before["task_list"], self.status()["task_list"])
+        db.execute("UPDATE thread_turns SET status='failed' WHERE thread_id=?", (worker,))
+        db.commit()
+        self.f.session = str(uuid4())
+        self.release(*flags, ok=False)
+        self.f.session = self.lead
+        self.release(*flags)
+        self.release(*flags, ok=False)
+        self.assertEqual("inspect_return", self.env.mission("brief")["next_action"])
+        self.lead_action("requeue", "build", "--reason", "复核前次输出和执行环境")
+        self.assertEqual("reclaimed", self.status()["task_list"][1]["history"][0]["result"]["interruption"]["kind"])
+        self.worker()
+        self.submit("build", proof("检查新的独立执行输出文件"))
+        self.f.session = self.lead
+        self.verdict()
+        self.submit("lead", proof("主会话复验完整结果及依赖"), confirm=self.status()["source_review"]["revision"])
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_release_cannot_bypass_pending_handoff_pause_or_unbound_reservation(self):
+        db = self.enroll_lead()
+        self.assign()
+        self.release(ok=False)
+        self.f.session = worker = str(uuid4())
+        self.bind()
+        self.checkpoint("build", "已对照相关记录和交付文件")
+        self.f.session = self.lead
+        self.run_task("transition", "--status", "paused")
+        self.f.session = worker
+        self.release(ok=False)
+        self.f.session = self.lead
+        self.run_task("transition", "--status", "active")
+        self.f.session = worker
+        self.run_task("handoff", "--task", "build")
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'completed',2)", (worker, str(uuid4())))
+        db.commit()
+        before = self.status()
+        self.release(ok=False)
+        self.f.session = self.lead
+        self.release("--force", "--previous-session", worker, ok=False)
+        self.assertEqual("wait_for_takeover", self.env.mission("brief")["next_action"])
+        self.assertEqual(before, self.status())
+
+    def test_release_and_submission_have_one_durable_winner(self):
+        self.start()
+        self.publish()
+        self.worker()
+        revision = self.info()["revision"]
+        def compete(action):
+            try:
+                if action == "release":
+                    self.release(revision=revision)
+                else:
+                    self.submit("build", proof("检查实际输出与预期一致"))
+                return action
+            except AssertionError as error:
+                self.assertRegex(str(error), "已变化|有效 claim")
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            winner, = [result for result in pool.map(compete, ["release", "submit"]) if result]
+        state = self.status()
+        expected = "blocked" if winner == "release" else "submitted"
+        self.assertEqual(expected, state["task_list"][1]["status"])
+        self.assertEqual(1, sum(e["kind"] in ("released", "submitted") for e in state["events"]))
+        self.assertEqual(2, state["session_count"])
+
+    def test_release_local_keeps_lead_source_and_attempt_cap(self):
+        db = self.history()
+        self.add_input(db, "开始自办工作")
+        self.start(1, mode="local")
+        self.classify("lead", [1])
+        self.publish()
+        for attempt in (1, 2):
+            self.lead_action("start-local")
+            self.release()
+            before = self.status()
+            self.assertEqual(attempt, before["task_list"][1]["attempts"])
+            self.lead_action("requeue", "build", "--reason", "检查当前环境后恢复", ok=attempt == 1)
+        self.assertEqual(before, self.status())
+        self.add_input(db, "继续调整已有项目")
+        self.assertEqual(1, len(self.status()["source_review"]["pending"]))
+        self.assertEqual(1, self.status()["session_count"])
+
+    def test_brief_wait_is_bounded_read_only_and_only_waits_for_the_lead(self):
+        self.start()
+        self.publish()
+        self.assertEqual("not_waiting", self.env.mission("brief", "--wait", "10")["wait_reason"])
+        self.assign()
+        path = Path(self.status()["file"])
+        before = path.read_bytes()
+        for seconds in ("-1", "121", "bad"):
+            self.env.mission("brief", "--wait", seconds, ok=False)
+        view = self.env.mission("brief", "--wait", "1")
+        self.assertEqual("timeout", view["wait_reason"])
+        self.assertEqual("wait_for_binding", view["next_action"])
+        self.assertEqual(before, path.read_bytes())
+        self.f.session = str(uuid4())
+        self.assertEqual("not_waiting", self.env.mission("brief", "--wait", "8")["wait_reason"])
+        self.bind()
+        self.assertEqual("not_waiting", self.env.mission("brief", "--wait", "8")["wait_reason"])
+
+    def test_brief_wait_returns_on_pending_input_and_expired_delivery(self):
+        db = self.enroll_lead()
+        self.assign()
+        path = Path(self.status()["file"])
+        state = mission._read(path)
+        state["tasks"][1]["reserved_at"] = "2001-01-01T00:00:00+00:00"
+        mission._write(path, state)
+        before = path.read_bytes()
+        expired = self.env.mission("brief", "--wait", "5")
+        self.assertEqual(("not_waiting", "inspect_delivery"), (expired["wait_reason"], expired["next_action"]))
+        self.add_input(db, "核对最新验收范围")
+        pending = self.env.mission("brief", "--wait", "5")
+        self.assertEqual(("not_waiting", "lead_reconcile"), (pending["wait_reason"], pending["next_action"]))
+        self.assertEqual(before, path.read_bytes())
+
+    def test_brief_wait_reports_change_without_leaking_revision_or_reclaiming(self):
+        self.start()
+        self.publish()
+        self.worker()
+        self.f.session, worker = self.lead, self.f.session
+        args = argparse.Namespace(project=self.env.project, id="review-run", wait=10)
+        def on_wait(seconds):
+            self.f.session = worker
+            self.submit("build", proof("核实等待期间的执行结果"))
+            self.f.session = self.lead
+        with patch.object(mission.Path, "cwd", return_value=self.f.cwd), \
+                patch.dict(mission.os.environ, CODEX_THREAD_ID=self.lead, CODEX_HOME=str(self.f.home)), \
+                patch.object(mission, "time", wraps=mission.time) as clock:
+            clock.sleep.side_effect = on_wait
+            view = mission.brief(args)
+        clock.sleep.assert_called_once()
+        self.assertEqual(("changed", "review"), (view["wait_reason"], view["next_action"]))
+        self.assertNotIn("revision", str(view))
+        self.assertNotIn("等待期间", str(view))
+        self.assertEqual(["build"], self.info()["submitted_tasks"])
 
     def test_dispatch_exhaustion_cannot_discard_last_result(self):
         self.start(2)

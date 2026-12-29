@@ -123,7 +123,13 @@ Hook 的继续提醒模式可用 `relay.py config --continue-mode off|user|norma
 6. 主会话在 execution 阶段只等待和只读核对。用 App 的 wait_threads 等待已确认的目标，执行方交接后按状态中的 worker 追踪新会话。超时先看实际状态，不重复创建。会话结束本身不代表通过。执行停止且回传后，检查实际文件、测试和结果，运行 `review --task <编号> --decision accept --reason <独立复核依据> --revision <当前值>`。未通过改用 return，保留依据，核对受影响的下游任务，按剩余预算重新派发。final 阶段对原始要求逐项独立验证，按原始编号填写相同的 covers 和 requirements，用 `complete --task lead` 提交独立证据和当前 --revision，桌面来源另附 --confirm-review。复用执行方结论不能代替主会话验证。核对 coverage、豁免、未测及变更后交付。
 7. 超过 15 分钟的派发不自动释放。确认未建聊、原执行已停写或阻断已解除后，仅主会话可按下节 requeue，已登记的移交仍须 resume。主会话异常结束且没有在途主会话移交时，先核实旧轮次、工作区、授权及无并发写入，再在新会话用 `recover-lead --previous-session <原主会话> --reason <核实依据> --revision <当前值>`。无法核实、名额不足或宿主不再调度时保留记录和明确入口。脚本不会自行建聊或唤醒已结束会话。
 
-派发和绑定之间若出现 lead_reconcile，主会话先核对新输入和原授权，执行者暂不绑定。用 lead 提交通过的 reconcile 后旧派发立即失效。复核返回的最新状态，确认旧目标未绑定、未写入，再按当前授权决定是否重新派发。若执行方已绑定，复核确认仅由当前执行方处理追加，主会话不抢占。执行者回传后继续在主会话追加需求。
+主会话可用 `brief --wait 30` 只读等待本机编排变化，最长 120 秒。仅在等待绑定、执行或接续且无来源缺口时等待。wait_reason 为 changed 时按最新 next_action 和 worker 核对，timeout 时先查实际会话，not_waiting 时处理当前事项。不要通过重复调用消耗模型请求。worker_turn 只反映最新桌面轮次。inspect_worker 表示轮次结束但尚未交付，须核实执行方、子代理、项目和交接记录，禁止自动回收或重发。
+
+派发和绑定之间若出现 lead_reconcile，主会话先核对新输入和原授权，执行者暂不绑定。用 lead 提交通过的 reconcile 后旧派发立即失效。复核返回的最新状态，确认旧目标未绑定、未写入，再按当前授权决定是否重新派发。已绑定的独立执行方只能给本项追加验收条件。需要新增分支、改动其他项或重新规划时，保留待复核输入并交回主会话。
+
+执行者或正在自办的主会话先保存真实进展并停止项目写入，再用 `release --task <执行项> --reason <停写依据> --next-step <恢复建议> --revision <当前值>` 交回未完工作。只有主会话核实独立执行方异常结束且已停写时，才能在同一命令追加 `--previous-session <当前执行方ID> --force` 收回。脚本重新检查本机最新轮次，无法确认时保留原状态。有在途移交只使用原回执 resume。实际验收失败或未测仍按原流程如实提交 failed 或 not_run。
+
+inspect_return 表示未完工作已交回并全局阻塞。主会话查 status --verbose 中本项的 result.summary、result.interruption.next_step、checkpoints 和来源缺口。不得计作通过。已确认恢复条件时用 requeue。确需改动计划且核实只影响本分支时，先 defer，再按下文 reconcile 或 replan，最后显式 requeue。历史、尝试上限、名额和派发预算保留。影响不明或需用户决定时保持停止。
 
 review 阶段默认逐项检查 submitted_tasks。确认执行已停写且下一项不会影响待审依据时，可给 start-local 或 assign 加 `--defer-review`，先处理 ready_tasks 中无关的项。每次仍只允许一个写入者。待审不解锁依赖。Git 状态变化时退回重验，禁止跳过审查。
 

@@ -548,6 +548,9 @@ def reconcile(args):
         coordinated = "coordination" in state
         planning = coordinated and coord.phase(state) == "analysis"
         if coordinated:
+            if task["id"] != "lead" and not coord.local(task) and (
+                    data.get("new_tasks") or any(row["task"] != task["id"] for row in data.get("append", []))):
+                raise ValueError("独立执行方只能追加本项验收。跨分支调整请先停止写入，用 release 交回主会话")
             reasons = {}
             for entry in data.get("append", []):
                 if "reopen" not in entry:
@@ -990,18 +993,69 @@ def draft(args):
     return result
 
 
-def brief(args):
-    """Read a single atomic state without status side effects, locks or reservation cleanup."""
-    path = _path(args.project, args.id)
+def _latest_turn(session):
+    with closing(sqlite3.connect((_home()/"thread_history_1.sqlite").as_uri()+"?mode=ro",
+                                 uri=True, timeout=1)) as db:
+        row = db.execute("SELECT status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal "
+                         "DESC LIMIT 1", (session,)).fetchone()
+    return row[0] if row else None
+
+
+def _worker_turn(state):
+    """An observation for the lead, never authority to release a worker."""
+    if coord.phase(state) != "execution":
+        return None
+    worker = next((t for t in state["tasks"][1:] if t["status"] == "in_progress"), None)
+    if not worker or worker.get("pending_handoff") or not (_home()/"thread_history_1.sqlite").is_file():
+        return None
+    try:
+        status = _latest_turn(worker["owner_session"])
+    except sqlite3.Error:
+        return "unknown"
+    return status if status in (*coord.ENDED_TURNS, "inProgress") else "unknown"
+
+
+def _brief_snapshot(args, path):
     if path.with_suffix(".json.lock").exists():
-        raise ValueError("任务更新中，稍后重新核对")
+        return None
     state = _read(path)
     if ("coordination" not in state or not Path(state["coordination"]["root"]).samefile(Path.cwd())
             or not Path(state["project"]).samefile(args.project)):
         raise ValueError("需要在原 App 根目录核对主任务编排")
     expired = any(_reservation_expired(t) for t in state["tasks"] if t["status"] == "reserved")
-    return coord.brief(state, os.environ.get("CODEX_THREAD_ID"), _next_task(state),
-                       _review(state), expired, _coverage(state))
+    review = _review(state)
+    view = coord.brief(state, os.environ.get("CODEX_THREAD_ID"), _next_task(state),
+                       review, expired, _coverage(state), _worker_turn(state))
+    return view, (state.get("progress_seq"), review["revision"])
+
+
+def brief(args):
+    """Wait only while the lead is parked. Never hold a lock or reclaim an assignment."""
+    path = _path(args.project, args.id)
+    seconds = _nonnegative(getattr(args, "wait", 0), "wait")
+    if seconds > 120:
+        raise ValueError("wait 最多 120 秒")
+    deadline = time.monotonic() + seconds
+    initial = None
+    while True:
+        snapshot = _brief_snapshot(args, path)
+        remaining = deadline - time.monotonic()
+        if snapshot is None:
+            if remaining <= 0:
+                raise ValueError("任务更新中，稍后重新核对")
+        else:
+            view, _ = snapshot
+            if not seconds:
+                return view
+            if initial is not None and snapshot != initial:
+                return dict(view, wait_reason="changed")
+            if (view["next_action"] not in ("wait_for_binding", "wait_for_worker", "wait_for_takeover")
+                    or any(view["sources"][key] for key in ("pending", "removed", "unmapped"))):
+                return dict(view, wait_reason="not_waiting")
+            if remaining <= 0:
+                return dict(view, wait_reason="timeout")
+            initial = snapshot
+        time.sleep(min(1, remaining))
 
 
 def status(args):
@@ -1029,11 +1083,11 @@ def status(args):
     if "coordination" in state:
         result["handoff_slots"] = max(0, state["max_sessions"] - state["session_count"] - coord.reserved_seats(state))
         if not getattr(args, "verbose", False):
-            result["coordination"] = coord.details(state, _next_task(state))
+            result["coordination"] = coord.details(state, _next_task(state), worker_turn=_worker_turn(state))
     if getattr(args, "verbose", False):
         result["source_review"] = _review(state)
         if "coordination" in state:
-            info = coord.details(state, _next_task(state), result["source_review"])
+            info = coord.details(state, _next_task(state), result["source_review"], _worker_turn(state))
             info["expired"] = any(_reservation_expired(t) for t in state["tasks"] if t["status"] == "reserved")
             if info["expired"] and info["next_action"] == "bind":
                 info["next_action"] = "inspect"
@@ -1212,12 +1266,46 @@ def defer(args):
 
 
 def _require_ended(session):
-    with closing(sqlite3.connect((_home()/"thread_history_1.sqlite").as_uri()+"?mode=ro",
-                                 uri=True, timeout=1)) as db:
-        last = db.execute("SELECT status FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal "
-                          "DESC LIMIT 1", (session,)).fetchone()
-    if not last or last[0] not in ("interrupted", "completed", "failed"):
+    if _latest_turn(session) not in coord.ENDED_TURNS:
         raise ValueError("无法核实原会话已结束")
+
+
+def release(args):
+    """Return unfinished work to the lead without claiming success or authorizing a retry."""
+    path = _path(args.project, args.id)
+    reason = _require_text(args.reason, "停写依据", 2000)
+    step = _require_text(args.next_step, "恢复建议", 1000)
+    if min(len(coord.normalized(text)) for text in (reason, step)) < 6:
+        raise ValueError("请具体说明停写原因和可核对的下一步")
+    with _lock(path):
+        state, _ = _coordinated(args, path)
+        lead = state["tasks"][0]
+        task = _find(state, args.task)
+        if (coord.phase(state) not in ("local", "execution") or task is lead
+                or task["status"] != "in_progress" or lead["status"] != "waiting"
+                or any(t.get("pending_handoff") for t in state["tasks"])):
+            raise ValueError("仅能交回正在执行且没有在途移交的分支")
+        owner = task["owner_session"]
+        if args.force or args.previous_session is not None:
+            coord.require_lead(state, args.session, "execution")
+            if not args.force or args.previous_session != owner:
+                raise ValueError("主会话收回中断任务须核对原持有者并同时指定 --previous-session 和 --force")
+            _require_ended(owner)
+        elif args.session != owner:
+            raise ValueError("仅当前执行者可主动交回，主会话不得抢占")
+        if not coord.local(task):
+            _track_source(state, owner)
+            _close_source(state, owner)
+        # A real interruption has no verdict. Keep it distinct from an unstarted
+        # deferred task, so requeue archives this attempt and rechecks both budgets.
+        interrupted = dict(kind="reclaimed" if args.force else "released", session=args.session,
+                           next_step=step, at=_now())
+        task.update(status="blocked", result=dict(summary=reason, evidence=[], interruption=interrupted))
+        lead["status"] = "in_progress"
+        state["status"] = "blocked"
+        _event(state, interrupted["kind"], session=args.session, task=args.task, owner=owner)
+        _write(path, state)
+    return dict(ok=True, task=args.task, phase="blocked", next_action="inspect_return")
 
 
 def recover_lead(args):
@@ -1895,6 +1983,12 @@ def main():
     delay = coordinated("defer", defer, "主会话复核后搁置局部阻塞，保留失败及依赖")
     delay.add_argument("--task", required=True)
     delay.add_argument("--reason", required=True)
+    give_back = coordinated("release", release, "停写并将未完任务交回主会话核实，不自动重试")
+    give_back.add_argument("--task", required=True)
+    give_back.add_argument("--reason", required=True)
+    give_back.add_argument("--next-step", required=True)
+    give_back.add_argument("--previous-session", help="主会话收回已中断任务时核对原持有者")
+    give_back.add_argument("--force", action="store_true", help="仅主会话核实原执行轮次已结束后使用")
     verdict = coordinated("review", review_work, "复核执行结果，验收或退回")
     verdict.add_argument("--task", required=True)
     verdict.add_argument("--decision", choices=("accept", "return"), required=True)
@@ -1907,6 +2001,7 @@ def main():
     show = sub.add_parser("status")
     overview = sub.add_parser("brief", help="只读查看主任务、当前角色、下一步及会话链接")
     common(overview)
+    overview.add_argument("--wait", default=0, help="主会话只读等待一次状态变化，最多 120 秒")
     overview.set_defaults(handler=brief)
     common(show); show.add_argument("--verbose", action="store_true"); show.set_defaults(handler=status)
     upcoming = sub.add_parser("next")
@@ -1968,7 +2063,7 @@ def main():
     args = parser.parse_args()
     try:
         linked = args.action in ("begin", "analyze", "bind", "claim", "resume", "complete", "checkpoint",
-                                 "publish", "replan", "assign", "start-local", "defer", "review", "recover-lead")
+                                 "publish", "replan", "assign", "start-local", "defer", "release", "review", "recover-lead")
         if linked or args.action in ("handoff", "relink", "reconcile") or (
                 args.action in ("requeue", "transition") and args.session):
             current = os.environ.get("CODEX_THREAD_ID", "")

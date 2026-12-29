@@ -9,6 +9,9 @@ from pathlib import Path
 import re
 
 
+ENDED_TURNS = ("completed", "interrupted", "failed")
+
+
 def mode(state):
     # Schema 2 only supported separate workers.
     return state["coordination"].get("mode", "delegated")
@@ -109,7 +112,7 @@ def enroll(state, task, session):
     sessions[session] = task["id"]
 
 
-def details(state, next_task, review=None):
+def details(state, next_task, review=None, worker_turn=None):
     lead, *workers = state["tasks"]
     coord = state["coordination"]
     current = next((t for status in ("reserved", "in_progress", "blocked", "submitted")
@@ -124,6 +127,10 @@ def details(state, next_task, review=None):
               "review": "review", "final": "verify", "blocked": "inspect"}.get(stage)
     if transferring:
         action = "resume" if stage not in ("paused", "stopped", "blocked") else None
+    elif stage == "execution" and worker_turn in ENDED_TURNS:
+        action = "inspect_worker"
+    elif stage == "blocked" and current and (current.get("result") or {}).get("interruption"):
+        action = "inspect_return"
     elif review and review.get("removed"):
         action = "inspect" if stage not in ("paused", "stopped", "completed") else None
     elif review and review.get("pending") and stage == "execution" and current and current["status"] == "reserved":
@@ -140,6 +147,7 @@ def details(state, next_task, review=None):
                   reserved_seats=reserved_seats(state), dispatch_remaining=state["max_sessions"] - state["dispatch_count"],
                   next_action=action, handoff_task=transferring,
                   worker=current["owner_session"] if current and not local(current) else None,
+                  worker_turn=worker_turn,
                   task=current and current["id"],
                   next_task=next_task["id"] if action in ("assign", "start_local") and next_task else None)
     if review is not None:
@@ -166,9 +174,9 @@ def check_plan(tasks, labels, scope):
         raise ValueError(f"计划缺少原始需求 {missing}")
 
 
-def brief(state, session, next_task, review, expired, coverage):
+def brief(state, session, next_task, review, expired, coverage, worker_turn=None):
     """Compact, non-authoritative view for the current thread. No prompt or ticket data."""
-    info = details(state, next_task, review)
+    info = details(state, next_task, review, worker_turn)
     lead, worker = info["lead"], info["worker"]
     stage, task, handoff = info["phase"], info["task"], info["handoff_task"]
     role = "lead" if session == lead else "worker" if worker and session == worker else (
@@ -177,13 +185,13 @@ def brief(state, session, next_task, review, expired, coverage):
     active = stage not in ("paused", "stopped", "completed", "blocked")
     if role == "lead":
         if not active:
-            action = {"paused": "inspect_pause", "blocked": "inspect"}.get(stage, "read_only")
+            action = {"paused": "inspect_pause", "blocked": info["next_action"]}.get(stage, "read_only")
         elif handoff:
             action = "wait_for_takeover" if stage == "execution" else "read_only"
         elif stage != "execution":
             action = info["next_action"]
         elif worker:
-            action = "wait_for_worker"
+            action = "inspect_worker" if info["next_action"] == "inspect_worker" else "wait_for_worker"
         elif info["next_action"] in ("lead_reconcile", "inspect"):
             action = info["next_action"]
         else:
@@ -195,6 +203,7 @@ def brief(state, session, next_task, review, expired, coverage):
                 ready_tasks=info["ready_tasks"], waiting_on=info["waiting_on"],
                 submitted_tasks=info["submitted_tasks"], deferred_tasks=info["deferred_tasks"],
                 task=task or info["next_task"], handoff_task=handoff, reservation_expired=expired,
+                worker_turn=worker_turn,
                 budget=dict(remaining=seats, reserved=info["reserved_seats"],
                             handoff_slots=max(0, seats-info["reserved_seats"]),
                             dispatch_remaining=info["dispatch_remaining"]),
