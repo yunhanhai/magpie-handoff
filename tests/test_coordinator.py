@@ -35,9 +35,9 @@ class Coordinated(unittest.TestCase):
             args = (*args, "--session", self.f.session)
         return self.env.mission(action, *args, ok=ok)
 
-    def start(self, seats=8, requirements="[test] 核实输出", ok=True):
+    def start(self, seats=8, requirements="[test] 核实输出", ok=True, mode=None):
         return self.run_task("analyze", "--objective", "验证跨会话执行及复验", "--requirements", requirements,
-                             "--max-sessions", str(seats), ok=ok)
+                             "--max-sessions", str(seats), *(["--mode", mode] if mode else []), ok=ok)
 
     def status(self):
         return self.run_task("status", "--verbose")
@@ -76,15 +76,253 @@ class Coordinated(unittest.TestCase):
                              "逐项检查工作区实际变更与测试日志", "--revision",
                              revision or self.info()["revision"], ok=ok)
 
-    def checkpoint(self, task, value):
+    def checkpoint(self, task, value, scope="test"):
         return self.run_task("checkpoint", "--task", task, "--next-step", "核实新的验收依据",
-                             "--evidence", json.dumps([proof(value)]))
+                             "--evidence", json.dumps([proof(value, scope=scope)]))
 
     def worker(self, task="build"):
         offer = self.assign(task)
         self.f.session = str(uuid4())
         self.bind(task)
         return offer
+
+    def lead_action(self, action, task="build", *args, ok=True):
+        return self.run_task(action, "--task", task, "--revision", self.info()["revision"], *args, ok=ok)
+
+    def test_analysis_only_can_deliver_but_never_publish_or_assign(self):
+        self.start(1, "[production] 正式验收", ok=False, mode="analysis-only")
+        self.start(1, "[review] 给出可行性分析", mode="analysis-only")
+        self.assertEqual(0, self.info()["reserved_seats"])
+        self.plan[0]["acceptance"] = ["[review] 核对分析结论"]
+        self.publish(ok=False)
+        self.assign(ok=False)
+        self.submit("lead", proof("没有提供分析环境证据"), ok=False)
+        self.submit("lead", proof("比对接口和依赖给出可行性结论", scope="review"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+        self.assertEqual(1, self.status()["session_count"])
+
+    def test_analysis_deliverable_needs_reviewed_desktop_sources_even_after_handoff(self):
+        self.f.relay("config", "--auto-handoff", "project")
+        self.start(2, "[review] 分析计划风险", mode="analysis-only")
+        self.lead = self.relay_once("lead", "核实输入范围及验收约定", scope="review")
+        self.turn = self.f.turn
+        self.assertEqual(0, self.status()["handoff_slots"])
+        db = self.history()
+        self.add_input(db, "补充原始分析范围")
+        self.run_task("reconcile", "--task", "lead")
+        evidence = proof("逐项确认交付计划的风险依据", scope="review")
+        self.submit("lead", evidence, ok=False)
+        self.classify("lead", [2], [dict(task="lead", text="[production] 检查正式输出")], ok=False)
+        self.classify("lead", [1])
+        self.submit("lead", evidence, ok=False)
+        self.submit("lead", evidence, confirm=self.status()["source_review"]["revision"])
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_local_plan_has_no_dispatch_and_needs_final_verification(self):
+        self.start(1, mode="local")
+        self.plan.append(dict(self.plan[0], id="verify", depends_on=["build"]))
+        self.publish()
+        self.assertEqual("start_local", self.env.mission("brief")["next_action"])
+        self.assign(ok=False)
+        self.lead_action("start-local", "verify", ok=False)
+        self.lead_action("start-local")
+        self.assertEqual("local", self.info()["phase"])
+        self.assertEqual("execute", self.env.mission("brief")["next_action"])
+        self.run_task("requeue", "--task", "build", "--revision", self.info()["revision"],
+                      "--reason", "不能抢占仍在执行的自办项", "--force", ok=False)
+        self.submit("build", proof("核实本地第一次输出结果"))
+        self.assertEqual("verify", self.info()["next_task"])
+        self.lead_action("start-local", "verify")
+        self.submit("verify", proof("独立比对本地日志和结果"))
+        self.assertEqual("final", self.info()["phase"])
+        self.submit("lead", proof("独立比对本地日志和结果"), ok=False)
+        self.submit("lead", proof("逐项复核运行结果和原始要求"))
+        self.assertEqual(1, self.status()["session_count"])
+        self.assertEqual(0, mission._read(Path(self.status()["file"]))["dispatch_count"])
+
+    def test_choose_ready_sibling_and_defer_review_without_unlocking_dependents(self):
+        self.start(4)
+        self.plan.extend([dict(self.plan[0], id="other"), dict(self.plan[0], id="child", depends_on=["other"])])
+        self.publish()
+        self.assertEqual(["build", "other"], self.info()["ready_tasks"])
+        self.worker("other")
+        self.submit("other", proof("先行核实第二个独立分支"))
+        self.f.session = self.lead
+        self.assertEqual(["build"], self.info()["ready_tasks"])
+        self.assign("build", ok=False)
+        def later(task, ok):
+            return self.lead_action("assign", task, "--token-file", str(self.ticket), "--defer-review", ok=ok)
+        self.ticket.write_text(uuid4().hex, encoding="ascii")
+        later("child", False)
+        self.assignment = later("build", True)["assignment"]
+        self.verdict("other", ok=False)
+        self.f.session = str(uuid4())
+        self.bind()
+        self.assertEqual("execute", self.env.mission("brief")["next_action"])
+        self.submit("build", proof("先行核实第二个独立分支"), ok=False)
+        self.submit("build", proof("随后核实第一个独立分支"))
+        self.f.session = self.lead
+        self.assertEqual(["build", "other"], self.info()["submitted_tasks"])
+        self.verdict("build")
+        self.assertEqual([], self.info()["ready_tasks"])
+        self.verdict("other")
+        self.assertEqual(["child"], self.info()["ready_tasks"])
+        self.worker("child")
+        self.submit("child", proof("核实依赖已验收后的子项"))
+        self.f.session = self.lead
+        self.verdict("child")
+        self.submit("lead", proof("从原始目标独立复验三个分支"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_legacy_coordinator_requires_delegation_and_upgrades_only_on_write(self):
+        self.start()
+        self.publish()
+        path = Path(self.status()["file"])
+        old = mission._read(path)
+        old["schema"] = 2
+        old["coordination"].pop("mode")
+        old["tasks"][1].pop("executor")
+        path.write_text(json.dumps(old), encoding="utf8")
+        before = path.read_bytes()
+        self.assertEqual("delegated", self.info()["mode"])
+        self.lead_action("start-local", ok=False)
+        self.assertEqual(before, path.read_bytes())
+        self.worker()
+        self.assertEqual(3, mission._read(path)["schema"])
+        self.submit("build", proof("核对旧任务执行结果与目标"))
+        self.f.session = self.lead
+        self.verdict()
+        self.submit("lead", proof("按旧目标另做主会话复查"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_recovered_local_task_never_reopens_the_old_lead_or_imports_future_input(self):
+        db = self.history()
+        self.add_input(db, "按原始目标进行本地实施")
+        self.start(2, mode="local")
+        self.classify("lead", [1])
+        self.publish()
+        self.lead_action("start-local")
+        self.checkpoint("build", "完成自办分支的输入核实")
+        old = self.lead
+        self.f.session = str(uuid4())
+        def recover(ok):
+            self.run_task("recover-lead", "--previous-session", old, "--reason", "前主会话已停止",
+                          "--revision", self.info()["revision"], ok=ok)
+        recover(False)
+        db.execute("UPDATE thread_turns SET status='interrupted' WHERE thread_id=?", (old,))
+        db.commit()
+        recover(True)
+        self.lead = self.f.session
+        self.assertEqual("execute", self.env.mission("brief")["next_action"])
+        self.f.session = old
+        self.add_input(db, "已接管后的旧会话无关话题")
+        self.submit("build", proof("不能继续提交原主会话结果"), ok=False)
+        self.f.session = self.lead
+        self.assertFalse(self.status()["source_review"]["pending"])
+        self.submit("build", proof("确认恢复自办任务并完成检查"))
+        self.submit("lead", proof("核对全部需求和产物所在位置"),
+                    confirm=self.status()["source_review"]["revision"])
+        self.assertTrue(self.status()["coverage"]["complete"])
+
+    def test_local_defer_and_return_never_release_suspended_descendants(self):
+        self.start(1, mode="local")
+        self.plan.append(dict(self.plan[0], id="child", depends_on=["build"]))
+        self.publish()
+        self.lead_action("start-local")
+        self.submit("build", proof("核实第一版输出的具体内容"))
+        self.lead_action("defer", "child", "--reason", "等待该分支单独依赖的输入")
+        self.verdict(decision="return")
+        self.lead_action("start-local")
+        self.submit("build", proof("返工后复核第二版输出内容"))
+        self.assertEqual(["child"], self.info()["deferred_tasks"])
+        self.assertEqual("waiting", self.info()["phase"])
+        self.lead_action("start-local", "child", ok=False)
+        self.lead_action("requeue", "child", "--reason", "核实缺失输入已经补齐")
+        self.lead_action("start-local", "child")
+        self.submit("child", proof("逐一检查子分支新增的输入"))
+        self.submit("lead", proof("重新核实原始需求到输出记录"))
+        self.assertEqual("completed", self.status()["status"])
+
+    def test_mixed_handoff_moves_local_work_and_lead_together_and_reserves_only_workers(self):
+        self.f.relay("config", "--auto-handoff", "project")
+        self.start(3, mode="mixed")
+        self.publish(ok=False)
+        self.plan[0]["executor"] = "lead"
+        self.plan += [dict(self.plan[0], id="check", depends_on=["build"], executor="worker"),
+                      dict(self.plan[0], id="report", depends_on=["check"])]
+        self.publish()
+        self.assertEqual(1, self.status()["handoff_slots"])
+        self.lead_action("start-local")
+        old = self.lead
+        self.lead = self.relay_once("build", "逐项核对主会话执行路径")
+        view = self.env.mission("brief")
+        self.assertEqual(("lead", "execute", "build"), (view["role"], view["next_action"], view["task"]))
+        self.assertNotIn("worker", view["links"])
+        self.assertEqual(0, view["budget"]["handoff_slots"])
+        self.f.session = old
+        self.submit("build", proof("旧主会话不得继续完成"), ok=False)
+        self.f.session = self.lead
+        self.submit("build", proof("接手后逐项验证自办任务"))
+        self.lead_action("start-local", "check", ok=False)
+        self.worker("check")
+        self.submit("check", proof("独立执行方对照运行日志"))
+        self.f.session = self.lead
+        self.lead_action("start-local", "report", "--defer-review", ok=False)
+        self.verdict("check")
+        self.lead_action("start-local", "report")
+        self.submit("report", proof("重新生成并核实交付清单"))
+        self.submit("lead", proof("按原始要求复验全部产物"))
+        self.assertTrue(self.status()["coverage"]["complete"])
+        self.assertEqual(3, self.status()["session_count"])
+
+    def test_deferred_ready_task_keeps_its_seat_and_suppresses_waiting_hook(self):
+        self.f.relay("config", "--auto-handoff", "project")
+        self.start(2)
+        self.publish()
+        self.lead_action("defer", "build", "--reason", "前置审批仅影响此项，已核实停写")
+        self.assertEqual("inspect_deferred", self.env.mission("brief")["next_action"])
+        self.assertEqual(0, self.status()["handoff_slots"])
+        self.assertEqual("waiting_for_dependency", self.f.relay("doctor")["mission_detail"]["reason"])
+        self.f.count(hooks.TOKENS)
+        self.assertNotIn("create_thread", str(self.f.send("PostToolUse")))
+        self.assertNotIn("asked", self.f.read_state())
+        self.lead_action("requeue", "build", "--reason", "审批完成可以开始")
+        self.worker()
+        self.assertEqual(1, self.status()["task_list"][1]["attempts"])
+
+    def test_branch_failure_requires_lead_decision_and_preserves_failure(self):
+        self.start(5)
+        self.plan.extend([dict(self.plan[0], id="child", depends_on=["build"]),
+                          dict(self.plan[0], id="other")])
+        self.publish()
+        self.worker()
+        self.submit("build", proof("外部条件缺失无法验收", status="not_run"))
+        why = ["--reason", "核实执行已停写，外部条件只影响本分支"]
+        self.lead_action("defer", "build", *why, ok=False)
+        self.f.session = self.lead
+        self.assertEqual("blocked", self.status()["status"])
+        self.assign("other", ok=False)
+        self.lead_action("defer", "build", *why)
+        self.assertEqual(["other"], self.info()["ready_tasks"])
+        self.assertEqual(["build"], self.info()["waiting_on"]["child"])
+        self.assign("child", ok=False)
+        self.worker("other")
+        self.submit("other", proof("不依赖外部条件的路径已验证"))
+        self.f.session = self.lead
+        self.verdict("other")
+        self.assertEqual("waiting", self.info()["phase"])
+        self.assertEqual([1], self.status()["coverage"]["not_run"])
+        self.submit("lead", proof("不能靠无关结果提前完成"), ok=False)
+        self.lead_action("requeue", "build", "--reason", "外部条件已恢复，核实原执行停写")
+        self.assertEqual("build", self.info()["next_task"])
+        self.assertEqual("not_run", self.status()["task_list"][1]["history"][-1]["result"]["evidence"][0]["status"])
+        for task in ("build", "child"):
+            self.worker(task)
+            self.submit(task, proof("重新核实外部条件下的输出" + task))
+            self.f.session = self.lead
+            self.verdict(task)
+        self.submit("lead", proof("复核全部分支依赖及汇总结果"))
+        self.assertTrue(self.status()["coverage"]["complete"])
 
     def new_desktop(self, source, parent, prompt, target):
         f = self.f
@@ -103,9 +341,9 @@ class Coordinated(unittest.TestCase):
                 stream.write("\n" + json.dumps(dict(type=kind, payload=payload)))
         f.count(150)
 
-    def relay_once(self, task, milestone):
+    def relay_once(self, task, milestone, scope="test"):
         f = self.f
-        self.checkpoint(task, milestone)
+        self.checkpoint(task, milestone, scope)
         f.count(hooks.TOKENS)
         self.assertIn("create_thread", str(f.send("PostToolUse")))
         marker = self.run_task("handoff", "--task", task)["marker"]
@@ -398,6 +636,72 @@ class Coordinated(unittest.TestCase):
         self.add_input(db, "绑定之后的需求只由执行方处理")
         self.classify("lead", [1], ok=False)
         self.assertEqual("execution", self.info()["phase"])
+
+    def test_reconcile_reopens_only_changed_branch_and_rejects_stale_acceptance(self):
+        self.plan += [dict(self.plan[0], id="child", depends_on=["build"]),
+                      dict(self.plan[0], id="sibling")]
+        db = self.enroll_lead()
+        self.worker("sibling")
+        self.submit("sibling", proof("检查无依赖的独立输出结果"))
+        self.f.session = self.lead
+        self.verdict("sibling")
+        self.worker()
+        self.submit("build", proof("执行方原始版本结果已返回"))
+        self.f.session = self.lead
+        revision = self.info()["revision"]
+        self.add_input(db, "请调整已回传的结果格式")
+        change = dict(task="build", text="[test] 复核新格式")
+        before = self.status()
+        self.classify("lead", [2], [change], ok=False)
+        self.assertEqual(before, self.status())
+        change["reopen"] = "原结果格式依据已发生变化"
+        self.classify("lead", [2], [change])
+        self.verdict(revision=revision, ok=False)
+        state = self.status()
+        self.assertEqual(["in_progress", "pending", "pending", "completed"],
+                         [t["status"] for t in state["task_list"]])
+        self.assertEqual("submitted", state["task_list"][1]["history"][0]["status"])
+        self.assertEqual([1, 2], state["task_list"][1]["requirements"])
+        self.assertEqual(["build"], state["coordination"]["ready_tasks"])
+        self.worker()
+        self.submit("build", proof("复核原始执行路径与变更"), proof("逐项比对变更后的格式", 2, 2))
+        self.f.session = self.lead
+        self.verdict()
+        self.worker("child")
+        self.submit("child", proof("核对依赖分支下游功能输出"))
+        self.f.session = self.lead
+        self.verdict("child")
+        self.add_input(db, "再调整已通过的主分支")
+        change["text"] = "[test] 补充输出约束"
+        before = self.status()
+        self.classify("lead", [3], [change], ok=False)
+        self.assertEqual(before, self.status())  # max_attempts protects accepted work
+
+    def test_independent_addition_to_local_plan_keeps_one_seat_and_lead_source(self):
+        db = self.history()
+        self.add_input(db, "主会话自办任务")
+        self.start(1, mode="local")
+        self.classify("lead", [1])
+        self.publish()
+        self.lead_action("start-local")
+        self.submit("build", proof("原始需求逐项验收结果"))
+        self.add_input(db, "增加一个无依赖分支")
+        review = self.status()["source_review"]
+        key = review["pending"][0]["key"]
+        extra = dict(id="doc", title="检查说明", after=None, executor="worker")
+        data = dict(revision=review["revision"], items={key: dict(requirements=[2])},
+                    new_tasks=[extra], append=[dict(task="doc", text="[test] 核对说明")])
+        file = self.f.home / "changes.json"
+        for ok in (False, True):
+            file.write_text(json.dumps(data), encoding="utf8")
+            self.run_task("reconcile", "--task", "lead", "--review-file", str(file), ok=ok)
+            extra["executor"] = "lead"
+        self.assertEqual([], self.status()["task_list"][-1]["depends_on"])
+        self.lead_action("start-local", "doc")
+        self.submit("doc", proof("检查说明与实际行为一致", 2))
+        self.submit("lead", proof("核实首项目标及相关文件"), proof("复查说明中的每个字段", 2, 2),
+                    confirm=self.status()["source_review"]["revision"])
+        self.assertTrue(self.status()["coverage"]["complete"])
 
     def test_returned_worker_freezes_its_sources_but_preserves_lead_updates(self):
         db = self.enroll_lead()

@@ -227,8 +227,13 @@ def review_prompt(state, limit, info):
         action = ("先用 next 核对，再独占 claim" if info["action"] == "next"
                   else "核实本会话仍持有该任务，继续上次 checkpoint 的下一步，不要重复 claim")
         if info.get("phase"):
-            action = (f"核对 coordination.phase={info['phase']}。按主任务编排流程继续，"
-                      "分析未完不得发布，执行会话仅回传本项，主会话须独立复验")
+            action = f"核对 coordination.phase={info['phase']} 和执行者。"
+            if info.get("mode") == "analysis-only":
+                action += "仅交付分析，按 review 范围验收 lead，不发布计划或派发"
+            elif info["phase"] == "local":
+                action += "主会话只继续当前自办项，完成后按依赖推进并另做终验"
+            else:
+                action += "分析未完不得发布，按就绪项及授权推进，执行会话仅回传本项，主会话须独立复验"
         text += (f"按 $magpie-handoff 在 App 根目录核对编排 {state['follow']['id']} 的 status --verbose，"
                  f"任务 {info['task']}，{action}。")
         gaps = info.get("coverage", {})
@@ -584,7 +589,7 @@ def handle(ev, home, data, usage):
                                      "有新证据时先 checkpoint 并整理剩余验收，继续获准工作。"
                                      "未到正式阈值，不得提前建聊或派发。")
             elif due and line != MANUAL and not recovery and info and info.get("reason") in (
-                    "waiting_for_worker", "returned"):
+                    "waiting_for_worker", "waiting_for_dependency", "returned"):
                 pass  # Do not consume the parked lead's alert or restart a finished worker.
             elif (due and line != MANUAL and not recovery and info and info.get("fresh") is False
                   and info["handoff_slots"] > 0 and policy != "off" and matched and not s.get("auto_offered")
