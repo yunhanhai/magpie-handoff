@@ -301,8 +301,9 @@ def withdraw_pending(state, lead):
     return task["id"], assignment
 
 
-def return_work(state, task, reason):
-    affected = {task["id"]}
+def reopen_branches(state, reasons):
+    """Invalidate the union once, even if the same input corrects both ends of an edge."""
+    affected = set(reasons)
     # A change invalidates all accepted work that depends on it, even indirectly.
     while True:
         previous = len(affected)
@@ -311,7 +312,48 @@ def return_work(state, task, reason):
             break
     for item in state["tasks"][1:]:
         if item["id"] in affected and item["status"] in ("completed", "submitted"):
+            reason = reasons.get(item["id"]) or (next(iter(reasons.values())) if len(reasons) == 1
+                                                 else "上游要求已变化，请按最新计划复核")
             reset_attempt(state, item, reason)
-    check_budget(state)
     state["failure_count"] += 1
     return sorted(affected)
+
+
+def return_work(state, task, reason):
+    affected = reopen_branches(state, {task["id"]: reason})
+    check_budget(state)
+    return affected
+
+
+def change_plan(state, changes):
+    """Only edit routing. The caller checks the final graph and budget before persisting."""
+    if not isinstance(changes, list) or not changes:
+        raise ValueError("changes 必须是非空调整数组")
+    tasks = {t["id"]: t for t in state["tasks"][1:]}
+    diffs, seen = [], set()
+    for change in changes:
+        if not isinstance(change, dict) or set(change) - {"task", "executor", "depends_on"}:
+            raise ValueError("仅允许按 task 调整 executor 或 depends_on")
+        key = change.get("task")
+        task = tasks.get(key)
+        if key in seen or not task or task["status"] not in ("pending", "deferred"):
+            raise ValueError("每个待执行或搁置的执行项只能调整一次")
+        seen.add(key)
+        before = dict(executor=task.get("executor", "worker"), depends_on=task["depends_on"])
+        after = dict(before)
+        if "executor" in change:
+            after["executor"] = executor(state, change)
+        if "depends_on" in change:
+            deps = change["depends_on"]
+            if (not isinstance(deps, list) or any(not isinstance(d, str) or d not in tasks for d in deps)
+                    or len(set(deps)) != len(deps)):
+                raise ValueError("depends_on 须列出互不重复的执行项完整编号")
+            if task["round"] > 1 and f"{task['base_id']}@r{task['round']-1}" not in deps:
+                raise ValueError("重复任务必须依赖其上一轮")
+            if set(deps) != set(before["depends_on"]):
+                after["depends_on"] = list(deps)
+        if before == after:
+            raise ValueError("调整未改变任务的执行者或依赖")
+        task.update(after)
+        diffs.append(dict(task=key, before=before, after=after))
+    return diffs

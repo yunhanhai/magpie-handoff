@@ -129,7 +129,9 @@ review 阶段默认逐项检查 submitted_tasks。确认执行已停写且下一
 
 失败或未测先全局阻塞。仅在确认执行已停写、问题局限于该分支且允许继续时，主会话用 `defer --task <编号> --reason <停写和影响依据> --revision <当前值>` 搁置阻塞项或尚未开工的就绪项。保留失败记录，依赖项继续等待。waiting 时核对 deferred_tasks，只有条件已恢复才用 requeue。不得将搁置算作通过，不得用它绕过全局叫停、暂停、授权或用户决定。
 
-发布后用 reconcile 的 append 追加到未完成的执行项，或用 new_tasks 新增步骤。独立分支明确写 `"after":null`，有前置条件时写原任务编号。若新要求改变已回传或已通过的结果，仅主会话可在对应 append 项附 `"reopen":"原结论需要重验的具体依据"`。本次复核一并退回该项及已执行的下游，保留无关分支、搁置状态和历史证据。先核对剩余预算和尝试次数，复核后检查实际影响范围。
+发布后用 reconcile 的 append 追加到未完成的执行项，或用 new_tasks 新增步骤。独立分支明确写 `"after":null`，单项依赖写原编号，联合验收写非空数组，如 `"after":["build","audit"]`。多个前置都通过后才可开工。若新要求改变已回传或已通过的结果，仅主会话可在对应 append 项附 `"reopen":"原结论需要重验的具体依据"`。按原依赖合并所有返工范围，重叠项只归档一次，保留无关分支、搁置状态和历史证据。主会话可给搁置项追加要求，不自动解除搁置。
+
+主会话核实权限、实际依赖和停写后，可在 dispatch、review 或 waiting 调整 pending 或 deferred 项。无新输入时用 `replan --changes <项目外JSON数组文件> --reason <具体依据> --revision <最新coordination.revision>`。有新输入时在 reconcile 文件顶层附相同的 changes 数组。示例为 `[{"task":"audit","executor":"lead","depends_on":["build","guide"]}]`。只改需要的字段。仅 mixed 可切换执行者，须符合用户授权。depends_on 替换完整依赖列表，使用展开后的任务编号，禁止去掉必需的上一轮。整批按最终图和预算核对。调整不分配会话，不重置尝试或解除搁置。重新查看 status --verbose 的 events、waiting_on、ready_tasks 和预算，仍有预留、活动执行者或移交时先走原恢复流程。
 
 coordination.reserved_seats 为在途交接、尚待独立执行的任务和未绑定预留保留名额。自办项不额外扣费。失败后重试在重排时核算。handoff_slots 只显示额外可用名额，已登记的 resume 使用保留名额。dispatch_remaining 为派发次数余量。主会话异常接管或返工前同时核对两种预算。即使使用 --force，也必须确认执行会话确已停止。查不到本机已有桌面历史中的持有者时保留原状态。
 

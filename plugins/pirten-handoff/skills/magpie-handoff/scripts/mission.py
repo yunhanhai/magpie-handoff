@@ -310,12 +310,16 @@ def _expand(tasks):
                 "reservation": None,
                 "reserved_at": None,
             })
-    ids = [item["id"] for item in result]
-    if len(set(ids)) != len(ids):
+    _validate_graph(result)
+    return result
+
+
+def _validate_graph(result):
+    tasks = {item["id"]: item for item in result}
+    if len(tasks) != len(result):
         raise ValueError("展开后的任务 ID 不能重复")
-    ids = set(ids)
     for item in result:
-        if any(dep not in ids for dep in item["depends_on"]):
+        if any(dep not in tasks for dep in item["depends_on"]):
             raise ValueError(f"任务 {item['id']} 依赖的轮次不存在")
     visiting, visited = set(), set()
 
@@ -325,15 +329,13 @@ def _expand(tasks):
         if task_id in visited:
             return
         visiting.add(task_id)
-        item = next(value for value in result if value["id"] == task_id)
-        for dependency in item["depends_on"]:
+        for dependency in tasks[task_id]["depends_on"]:
             visit(dependency)
         visiting.remove(task_id)
         visited.add(task_id)
 
     for item in result:
         visit(item["id"])
-    return result
 
 
 def _dependency_reference(value, base_ids):
@@ -546,6 +548,7 @@ def reconcile(args):
         coordinated = "coordination" in state
         planning = coordinated and coord.phase(state) == "analysis"
         if coordinated:
+            reasons = {}
             for entry in data.get("append", []):
                 if "reopen" not in entry:
                     continue
@@ -555,26 +558,43 @@ def reconcile(args):
                 reason = _require_text(entry["reopen"], "返工依据", 2000)
                 if len(coord.normalized(reason)) < 6:
                     raise ValueError("请说明新增要求影响原结论的依据")
-                affected = coord.return_work(state, target, reason)
-                _event(state, "reopened", session=args.session, task=target["id"], affected=affected, reason=reason)
+                reasons.setdefault(target["id"], []).append(reason)
+            if reasons:
+                merged = {key: "；".join(dict.fromkeys(values)) for key, values in reasons.items()}
+                affected = coord.reopen_branches(state, merged)
+                for key, reason in merged.items():
+                    _event(state, "reopened", session=args.session, task=key, affected=affected, reason=reason)
         for addition in data.get("new_tasks", []):
-            # Only an explicit null denotes an independent branch. Never rewrite existing edges.
-            parent = None if coordinated and addition["after"] is None else _find(state, addition["after"])
-            if coordinated and (planning or (parent and parent["id"] == "lead")):
+            after = addition["after"]
+            if coordinated and after is None:
+                deps = []
+            elif coordinated and isinstance(after, list):
+                if not after or not all(isinstance(d, str) for d in after) or len(set(after)) != len(after):
+                    raise ValueError("多个前置任务须用非空、无重复的编号数组，无依赖请明确用 null")
+                deps = list(after)
+            else:
+                deps = [after]
+            parents = [_find(state, dep) for dep in deps]
+            if coordinated and (planning or "lead" in deps):
                 raise ValueError("分析阶段请追加到 lead，发布后仅可依赖执行任务")
             name = addition["id"]
+            allowed = ("completed", "in_progress", "pending", "submitted", "deferred")
             if (not TASK_ID.fullmatch(name) or any(t["id"] == name for t in state["tasks"])
-                    or (parent and parent["status"] not in ("completed", "in_progress", "pending", "submitted", "deferred"))):
+                    or any(parent["status"] not in allowed for parent in parents)):
                 raise ValueError("新增任务编号或前置任务无效")
             criteria = [row["text"] for row in data.get("append", []) if row["task"] == name]
             new_task = _expand(_validate_tasks([dict(id=name, title=addition["title"], acceptance=criteria)]))[0]
-            new_task["depends_on"] = [parent["id"]] if parent else []
+            new_task["depends_on"] = deps
             if coordinated:
                 new_task["requirements"] = []
                 new_task["executor"] = coord.executor(state, addition)
             new_tasks[name] = new_task
-            position = state["tasks"].index(parent)+1 if parent else len(state["tasks"])
+            position = max((state["tasks"].index(p)+1 for p in parents), default=len(state["tasks"]))
             state["tasks"].insert(position, new_task)
+        if "changes" in data:
+            if not coordinated or task["id"] != "lead" or planning:
+                raise ValueError("只有已发布计划的主会话可随输入调整任务")
+            _apply_changes(state, args.session, data["changes"], "根据已复核的新增输入调整执行计划")
         if (not coordinated and new_tasks and state["session_count"] +
                 sum(t["status"] == "pending" for t in state["tasks"]) > state["max_sessions"]):
             raise ValueError("新增任务超出预算，请将关联验收追加到现有任务")
@@ -583,7 +603,9 @@ def reconcile(args):
             text = _require_text(addition["text"], "新增需求", 2000)
             if coordinated and coord.mode(state) == "analysis-only" and _scope(text) not in (None, "review"):
                 raise ValueError("仅分析任务不能追加实施范围的验收")
-            if (target["status"] not in ("pending", "in_progress") or len(text.splitlines()) != 1
+            writable = target["status"] in ("pending", "in_progress") or (
+                coordinated and task["id"] == "lead" and target["status"] == "deferred")
+            if (not writable or len(text.splitlines()) != 1
                     or text in _requirements(state)):
                 raise ValueError("每条新增要求必须独立且指向未完成任务")
             state["requirements"] = _require_text(state["requirements"]+"\n"+text, "requirements")
@@ -1061,6 +1083,31 @@ def publish(args):
         _event(state, "published", session=args.session, task_count=len(workers))
         _write(path, state)
     return dict(ok=True, phase="dispatch", next_task=_next_task(state)["id"])
+
+
+def _apply_changes(state, session, changes, reason):
+    coord.require_lead(state, session, "dispatch", "review", "waiting")
+    diffs = coord.change_plan(state, changes)
+    _validate_graph(state["tasks"][1:])
+    _event(state, "replanned", session=session, changes=diffs, reason=reason)
+
+
+def replan(args):
+    """Modify a published plan in place without allocating, revoking or resuming a session."""
+    path = _path(args.project, args.id)
+    changes = json.loads(args.changes.read_text(encoding="utf-8-sig"))
+    reason = _require_text(args.reason, "调整依据", 2000)
+    if len(coord.normalized(reason)) < 6:
+        raise ValueError("请说明调整执行者或依赖的具体依据")
+    with _lock(path):
+        state, review = _coordinated(args, path)
+        coord.check_sources(review)
+        _apply_changes(state, args.session, changes, reason)
+        coord.check_budget(state)
+        _write(path, state)
+    info = coord.details(state, _next_task(state))
+    return dict(ok=True, phase=info["phase"], ready_tasks=info["ready_tasks"],
+                waiting_on=info["waiting_on"], reserved_seats=info["reserved_seats"])
 
 
 def _select_work(state, review, args):
@@ -1835,6 +1882,9 @@ def main():
     seal = coordinated("publish", publish, "主会话核对来源、需求与预算，发布执行计划")
     seal.add_argument("--tasks", type=Path, required=True)
     seal.add_argument("--summary", required=True)
+    revise = coordinated("replan", replan, "主会话批量调整尚未执行或已搁置任务的执行者和依赖")
+    revise.add_argument("--changes", type=Path, required=True, help="项目外的 UTF-8 JSON 调整数组")
+    revise.add_argument("--reason", required=True)
     for name, handler, description in (("assign", assign, "独占预留就绪的独立执行任务"),
                                        ("start-local", start_local, "主会话开始一个就绪的自办任务")):
         command = coordinated(name, handler, description)
@@ -1918,7 +1968,7 @@ def main():
     args = parser.parse_args()
     try:
         linked = args.action in ("begin", "analyze", "bind", "claim", "resume", "complete", "checkpoint",
-                                 "publish", "assign", "start-local", "defer", "review", "recover-lead")
+                                 "publish", "replan", "assign", "start-local", "defer", "review", "recover-lead")
         if linked or args.action in ("handoff", "relink", "reconcile") or (
                 args.action in ("requeue", "transition") and args.session):
             current = os.environ.get("CODEX_THREAD_ID", "")
