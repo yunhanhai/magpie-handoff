@@ -14,16 +14,25 @@ $scriptPath = [regex]::Escape([IO.Path]::GetFullPath($Entry))
 $pattern = '^(?:"[^"]*\\python\.exe"|[^\s"]*python\.exe)\s+-I\s+-B\s+(?:"' + $scriptPath + '"|' + $scriptPath + ')$'
 $deadline = [DateTime]::UtcNow.AddSeconds(50)
 while ([DateTime]::UtcNow -lt $deadline) {
-    $children = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%.exe' AND CommandLine LIKE '%pirten-handoff%handoff.py%'" -Property CommandLine,ParentProcessId,CreationDate
-    foreach ($child in $children) {
-        if (-not $child.CommandLine -or $child.CommandLine.Replace('/', '\') -notmatch $pattern) { continue }
-        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($child.ParentProcessId)"
-        if ($parent.ParentProcessId -eq $server -and $parent.Name -in @('pwsh.exe','powershell.exe') -and
-            $parent.CommandLine -like '*handoff.py*') {
+    # Short callbacks can exit before a second query. Match both ends of the
+    # process tree in one enumeration and reject mismatched or recycled PIDs.
+    $snapshot = @(Get-CimInstance Win32_Process -Filter "(Name LIKE 'python%.exe' OR Name='pwsh.exe' OR Name='powershell.exe') AND CommandLine LIKE '%handoff.py%'" -Property Name,CommandLine,ProcessId,ParentProcessId,CreationDate)
+    $parents = @{}
+    foreach ($p in $snapshot) {
+        if ($p.Name -in @('pwsh.exe','powershell.exe') -and $p.ParentProcessId -eq $server -and
+            $p.CommandLine -like '*handoff.py*' -and $p.CreationDate) {
+            $parents[[string]$p.ProcessId] = $p
+        }
+    }
+    foreach ($child in $snapshot) {
+        if ($child.Name -notlike 'python*.exe' -or -not $child.CreationDate -or
+            -not $child.CommandLine -or $child.CommandLine.Replace('/', '\') -notmatch $pattern) { continue }
+        $parent = $parents[[string]$child.ParentProcessId]
+        if ($parent -and $parent.CreationDate -le $child.CreationDate) {
             [pscustomobject]@{server=$server; started=([DateTimeOffset]$child.CreationDate).ToUnixTimeSeconds()} | ConvertTo-Json -Compress
             exit 0
         }
     }
-    Start-Sleep -Milliseconds 80
+    Start-Sleep -Milliseconds 35
 }
 throw 'No matching live Desktop Hook observed'
