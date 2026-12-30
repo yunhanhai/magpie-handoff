@@ -17,7 +17,7 @@ class Bounded(unittest.TestCase):
         self.addCleanup(self.f.doCleanups)
         self.project = self.f.cwd / "子仓库"
         self.project.mkdir()
-        self.script = hooks.path.parents[1] / "skills/magpie-handoff/scripts/mission.py"
+        self.script = hooks.path.parents[1] / "skills/pirten-handoff/scripts/mission.py"
         self.config = self.f.relay("config", "--continue-mode", "both", "--continue-on-stop",
                                    "bounded", "--stop-limit", "3", "--during-requests", "2", "4", "6")
 

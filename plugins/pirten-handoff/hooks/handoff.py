@@ -7,12 +7,12 @@ import sqlite3
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/magpie-handoff/scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills/pirten-handoff/scripts"))
 from relay import (CONTEXT_FIELDS, FIELDS, OPTIONAL_FIELDS, ID, PIRTEN_MODEL,
                    continuation_limits, desktop_path, during_scope,
                    auto_scope, continuation_settings, counter_path, limit_error, new_chat,
                    new_chat_from_thread, project_dir, ensure_external_state, reconcile_routes, save,
-                   thresholds, usage_stats, verified_delegation, pirten_route)
+                   thresholds, usage_stats, verified_delegation, pirten_route, route_incomplete)
 from mission import progress
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runtime import (VERSION, record_event, observe, confirm_progress, ordinary, superseded,
@@ -119,7 +119,7 @@ def guidance(count, tokens, link, auto, model, manual=False, child_note="", appr
     how = ("此次提醒允许尝试一次自动交接，仅本轮有效。先" + evidence +
            "确认没有撤销、没有待处理的新输入。仅当仍有未完成的已授权工作、用户没有要求停下、"
            f"可以确定当前本地项目、相同目录及模型 {model}，并且 App 提供创建对话工具时，"
-           "先回看本轮和更早的用户要求，逐项找出尚未完成的后续优化。按 $magpie-handoff 的说明把五项必填摘要、阶段进展、近期关键操作和可选的已启用 Skills 行用 relay.py save --require-context 落盘并核验。"
+           "先回看本轮和更早的用户要求，逐项找出尚未完成的后续优化。按 $pirten-handoff 的说明把五项必填摘要、阶段进展、近期关键操作和可选的已启用 Skills 行用 relay.py save --require-context 落盘并核验。"
            "成功后，使用 Codex App 的 mcp__codex_app__create_thread 仅创建一次相同项目和目录的本地新对话，明确指定原模型。"
            "首条消息用 save 返回的 prompt 加原授权边界，不携带自动交接授权，不引用尚未生成的文件。"
            "让新会话核对实际进度后继续。核对工具返回的会话 ID 后报告链接并停止旧会话。"
@@ -234,7 +234,7 @@ def review_prompt(state, limit, info):
                 action += "主会话只继续当前自办项，完成后按依赖推进并另做终验"
             else:
                 action += "分析未完不得发布，按就绪项及授权推进，执行会话仅回传本项，主会话须独立复验"
-        text += (f"按 $magpie-handoff 在 App 根目录核对编排 {state['follow']['id']} 的 status --verbose，"
+        text += (f"按 $pirten-handoff 在 App 根目录核对编排 {state['follow']['id']} 的 status --verbose，"
                  f"任务 {info['task']}，{action}。")
         gaps = info.get("coverage", {})
         if gaps.get("missing_requirements") or gaps.get("missing_acceptance"):
@@ -278,7 +278,7 @@ def automatic_prompt(tid, model, policy, ref=None, info=None):
     return (f"Pirten 自动交接已到阈值。用户已选择自动建聊范围 {policy}。本地来源 codex://threads/{tid}。"
             "现在暂停项目写入，先检查任务是否仍有已获授权的未完成步骤。已完成、用户要求停止、需用户决定或仍有并发写入时不要创建。"
             f"{mission_note}"
-            "否则立即按 $magpie-handoff 自动交接流程，用 relay.py status 复核设置未撤销，"
+            "否则立即按 $pirten-handoff 自动交接流程，用 relay.py status 复核设置未撤销，"
             "在 App 的项目根目录执行 relay.py save --require-context 并用 check 核验。"
             "通过 App list_threads 和 list_projects 核对来源和本地目录一致。"
             "用 relay.py dispatch --file <file> --sha256 <sha256> 独占登记，仅当返回 reserved 时，"
@@ -343,14 +343,21 @@ def handle(ev, home, data, usage):
         row = db.execute("SELECT data FROM state WHERE id=1").fetchone()
         s = json.loads(row[0]) if row else {"n": 0, "tokens": 0}
         result = {}
+        other_turn = bool(s.get("user_turn") and s["user_turn"] != turn)
+        if other_turn and name in ("PostToolUse", "Stop"):
+            return {}  # A delayed callback must not act on a newer submission.
         record_event(db, ev)
         if name == "PostModelRequest":
             # Count attempts, including compaction. Older or partial events
             # without a request ID cannot be deduplicated.
             request_id = ev.get("request_id")
+            late_attempt = False
             if request_id:
+                attempt = ev.get("attempt_number") or 1
+                late_attempt = bool(db.execute("SELECT 1 FROM seen WHERE request=? AND attempt>? LIMIT 1",
+                                               (request_id, attempt)).fetchone())
                 added = db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)",
-                                   (request_id, ev.get("attempt_number") or 1)).rowcount
+                                   (request_id, attempt)).rowcount
             else:
                 added = 1
             if added:
@@ -362,11 +369,12 @@ def handle(ev, home, data, usage):
                 if subagent:
                     s["subagent_n"] = s.get("subagent_n", 0) + 1
                 value = (ev.get("token_usage") or {}).get("input_tokens")
-                if not subagent and isinstance(value, int) and value > 0:
+                timely = not subagent and not other_turn and not late_attempt
+                if timely and type(value) is int and value > 0:
                     if s.get("follow"):
                         s["input_window"] = (s.get("input_window", []) + [value])[-4:]
                     s["tokens"] = value  # Each thread has its own context window.
-                if not subagent:
+                if timely or (not subagent and not other_turn and limit_error(ev.get("error"))):
                     observe(s, ev)
                     if s.get("hard_stop") and limit_error(ev.get("error")):
                         s["hard_stop"] = True
@@ -395,8 +403,13 @@ def handle(ev, home, data, usage):
             if name == "PostToolUse" and s.get("intake", {}).get("turn") == turn:
                 s["intake"]["tools"] += 1
             before = s["n"]
-            routes = usage_stats(usage, tid)
+            routes = usage_stats(usage, tid, model)
             reconcile_routes(s, routes, turn if name != "UserPromptSubmit" else None)
+            interrupted = route_incomplete(s, routes, model)
+            if interrupted:
+                s["route_failure_model"] = model
+            elif s.get("route_failure_model") == model:
+                s.pop("route_failure_model")
             if routes.total > before:
                 s["tokens"] = previous_root_input(ev["transcript_path"]) or s["tokens"]
             # A late HTTP 400 can justify offering recovery, but only the
@@ -442,7 +455,7 @@ def handle(ev, home, data, usage):
                 continuation = continue_guidance(mode, line)
                 if continuation:
                     if bounded:
-                        continuation += ("多步骤工作请按 $magpie-handoff 核对或建立有预算的任务编排。"
+                        continuation += ("多步骤工作请按 $pirten-handoff 核对或建立有预算的任务编排。"
                                          "在 App 根目录用 mission.py complete 或 checkpoint 记录真实验收进展。"
                                          "未关联编排最多自动复核一次，不要为获得复核编造进展。")
                     result = context(name, continuation)
@@ -471,7 +484,7 @@ def handle(ev, home, data, usage):
             policy = auto_scope(home, ev["cwd"])
             stale = superseded(home)
             during = (during_request(db, home, ev, s, routes, schedule)
-                      if name == "PostToolUse" and not due else 0)
+                      if name == "PostToolUse" and not due and not interrupted else 0)
             ref = s.get("follow")
             info = None
             prepare = (bounded and ref and name == "PostToolUse" and not due and not during
@@ -495,10 +508,10 @@ def handle(ev, home, data, usage):
             matched = incoming or (s.get("user_model") == model and s.get("user_turn") == turn)
             if incoming:
                 s.update(incoming)
-            if (matched and policy != "off" and not recovery and name == "PostToolUse"
+            if (matched and policy != "off" and not recovery and not interrupted and name == "PostToolUse"
                     and not s.get("auto_offered") and not stale):
                 confirm_progress(s, ev)
-            eligible = (policy != "off" and not s.get("disable_auto") and not s.get("auto_offered")
+            eligible = (policy != "off" and not interrupted and not s.get("disable_auto") and not s.get("auto_offered")
                         and s.get("pause_turn") != turn
                         and (s.get("handoff_depth", 0) < 2 or (info and s.get("earned_seq")))
                         and (not info or (not info["reason"] and info["handoff_slots"] > 0
@@ -541,6 +554,9 @@ def handle(ev, home, data, usage):
                         result["systemMessage"] = "旧会话异常，先核对实际进度。" + route_note(s) + link
                 elif recovery:
                     result["systemMessage"] = "旧会话异常，先核对实际进度。" + route_note(s) + link
+                elif interrupted:
+                    s["stop_reason"] = "route_incomplete"
+                    result["systemMessage"] = "Pirten 最新路由异常，保留现场。请核对原轮次与实际结果，勿重复派发。"
                 elif due and s.get("mute") != turn:
                     result["systemMessage"] = (f"Pirten 已观察 {s['n']} 次请求，最近输入 {s['tokens']} tokens。"
                                                f"{route_note(s)}"
@@ -574,6 +590,10 @@ def handle(ev, home, data, usage):
                                  "请直接继续下一步并验证。任务已完成、用户要求暂停、仅咨询或需要用户决定时收尾。"
                                  "这条提示不代表用户发言，不增加授权，不要发送消息或新建对话。")
                 result["systemMessage"] = f"Pirten 第 {during} 次请求，已提示继续未完工作。"
+            elif interrupted and not recovery and line != MANUAL:
+                if due and not result and s.get("route_notice") != turn:
+                    s["route_notice"] = turn
+                    result["systemMessage"] = "Pirten 最新路由异常，先核实实际进度。保留本轮交接机会，不重发。"
             elif due and eligible and not s.get("auto"):
                 s.update(incoming or {}, asked=turn, auto_offered=turn, handoff_state="offered")
                 result = context(name, automatic_prompt(tid, model, policy, ref, info))

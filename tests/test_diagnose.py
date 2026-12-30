@@ -25,7 +25,7 @@ class RouteDiagnostics(unittest.TestCase):
         self.log = self.home / ".config/magpie/usage.jsonl"
         self.log.parent.mkdir(parents=True)
         self.tid = str(uuid4())
-        self.row = dict(native_session=self.tid, provider="pirten-fix", host="free.pirten.com",
+        self.row = dict(native_session=self.tid, provider="pirten-fix", host="api.pirten.com",
                         ep="/v1/responses", model="test", kind="agent_created_thread", status=200)
 
     def write(self, *changes):
@@ -34,6 +34,17 @@ class RouteDiagnostics(unittest.TestCase):
     def health(self, rows, errors):
         return diagnose.route_health(self.log, self.tid, dict(route_requests=rows, errors=errors,
                                                               identified_hook_requests=rows-errors))
+
+    def test_endpoint_migration_keeps_history_and_detects_limit(self):
+        self.write(dict(host="free.pirten.com", status=502), {},
+                   dict(provider="pirten", status=400, err="累计调用已达 100 次上限"),
+                   dict(host="api.pirten.com.invalid"), dict(ep="/v2/responses"),
+                   dict(provider="other"), dict(native_session=str(uuid4())))
+        routes = diagnose.relay.usage_stats(self.log, self.tid)
+        self.assertEqual((3, 1, 2, True), (routes.total, routes.successful, routes.errors, routes.limited))
+        health = self.health(3, 2)
+        self.assertEqual("matching_counts", health["scope"])
+        self.assertEqual("quota", health["last_failure"]["reason"])
 
     def test_hidden_transport_errors_and_retry_in_cli(self):
         self.write({}, dict(status=502, err="unexpected EOF"), dict(status=502, err="EOF PRIVATE"), {})
@@ -116,3 +127,27 @@ class RouteDiagnostics(unittest.TestCase):
         self.assertEqual("no_rows", self.health(4, 1)["scope"])
         self.write(dict(status="PRIVATE", upstream_status={}, t="PRIVATE", err={"message": "PRIVATE"}))
         self.assertNotIn("PRIVATE", str(self.health(1, 1)))
+
+    def test_outage_stream_failures_agree_with_relay_and_reset_only_on_clean_end(self):
+        self.write(dict(status=502, err="EOF"), dict(upstream_status=200, err="unexpected EOF PRIVATE"),
+                   dict(stop="response.incomplete"), dict(stop="FAILED"), dict(stop="aborted"),
+                   dict(stop="cancelled"), dict(err={"message":"x509: certificate is valid for PRIVATE, not OTHER"}),
+                   dict(model="other"), dict(stop="completed", usage_unknown=True))
+        stats = diagnose.relay.usage_stats(self.log, self.tid)
+        health = self.health(9, 7)
+        self.assertEqual((9, 2, 7), (stats.total, stats.successful, stats.errors))
+        self.assertEqual(("matching_counts", 6, 7), (health["scope"], health["stream_errors"],
+                                                    health["longest_error_run"]))
+        self.assertEqual(2, health["by_reason"]["transient_eof"])
+        self.assertEqual(2, health["by_reason"]["cancelled"])
+        self.assertEqual("permanent_certificate", health["last_failure"]["reason"])
+        self.assertEqual(9, health["last_failure"]["later_success_at"])
+        self.assertNotIn("PRIVATE", str(health))
+
+    def test_outage_interrupted_success_headers_never_close_a_gap(self):
+        self.write(dict(status=503), dict(stop="error", upstream_status=200, err="connection reset PRIVATE"))
+        health = self.health(2, 2)
+        self.assertEqual(2, health["last_failure"]["at"])
+        self.assertIsNone(health["last_failure"]["later_success_at"])
+        self.assertEqual(2, health["trailing_errors"])
+        self.assertNotIn("PRIVATE", str(health))

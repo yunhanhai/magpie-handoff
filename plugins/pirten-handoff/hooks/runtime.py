@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 import re
 
-from relay import limit_error
+from relay import CANCELLED, FAILED, error_text, limit_error, outcome
 
 VERSION = json.loads((Path(__file__).resolve().parents[1] / ".codex-plugin/plugin.json").read_bytes())["version"]
 MAX_TRANSIENT = 3
 TRANSIENT = re.compile(
     r"\b(?:408|502|503|504|eof|timeout|timed out|temporarily unavailable|connection reset|"
-    r"stream disconnected|connection closed|connection aborted|broken pipe|network error)\b|超时|连接重置|服务临时不可用", re.I)
+    r"stream disconnected|connection closed|connection aborted|broken pipe|network error|"
+    r"forcibly closed|reset by peer|connection timed out|deadline exceeded)\b|超时|连接重置|服务临时不可用", re.I)
 PERMANENT = re.compile(
     r"\b(?:401|403|certificate|x509|unauthorized|forbidden|permission denied|invalid_api_key|"
     r"authentication|invalid request|context_length_exceeded)\b|证书|权限不足|鉴权失败", re.I)
@@ -60,24 +61,20 @@ def record_event(db, event):
 def observe(state, event):
     """Only a new, successful root sampling request may close a transient gap."""
     turn, model = event["turn_id"], event["model"]
-    status = str(event.get("status", "")).lower()
-    error = event.get("error")
-    if isinstance(error, dict):
-        error = " ".join(str(error.get(k, "")) for k in ("code", "type", "message", "status"))
-    if not isinstance(error, str):
-        error = ""
+    status = outcome(event.get("status"))
+    error = error_text(event.get("error"))
     fail = state.get("last_failure", {})
     current = fail.get("turn") == turn
     if state.get("user_turn") and state["user_turn"] != turn:
         return
-    if status in ("failed", "cancelled", "canceled", "aborted", "error"):
+    if status in FAILED or event.get("error"):
         if limit_error(error):
             reason = "quota"
-        elif status in ("cancelled", "canceled", "aborted") or CANCEL.search(error):
+        elif status in CANCELLED or CANCEL.search(error):
             reason = "cancelled"
         elif PERMANENT.search(error):
             reason = "permanent"
-        elif TRANSIENT.search(error):
+        elif TRANSIENT.search(error) or status in ("timeout", "disconnected"):
             reason = "transient"
         else:
             reason = "unknown"
@@ -144,7 +141,7 @@ def ordinary(state, line, turn, tid):
     mid = "work-" + turn
     state["intake"] = dict(id=mid, turn=turn, source=tid, sha256=fingerprint,
                            stages=["work", "verify"], tools=0)
-    return (f"已记录本轮原始需求来源和指纹。先核对用户范围和停止条件。多阶段任务按 $magpie-handoff "
+    return (f"已记录本轮原始需求来源和指纹。先核对用户范围和停止条件。多阶段任务按 $pirten-handoff "
             "优先接续已关联编排。需要主任务编排时用 analyze，按授权选 --mode。仅交付分析用 analysis-only，"
             "主会话自办用 local，逐项分配用 mixed，全部独立执行用 delegated。没有建聊授权不得派发。"
             "其他多阶段任务没有编排时，在 App 根从 Skill 的 scripts 运行 mission.py begin "

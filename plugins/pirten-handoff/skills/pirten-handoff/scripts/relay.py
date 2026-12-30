@@ -21,6 +21,10 @@ OPTIONAL_FIELDS = ("已启用 Skills", "阶段进展", "近期关键操作")
 HEADER = "# Magpie 会话交接 v1"
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 PIRTEN_MODEL = re.compile(r"pirten(?:-fix)?/[a-zA-Z0-9_.+@-]+")
+PIRTEN_HOST = "api.pirten.com"
+PIRTEN_BASE = f"https://{PIRTEN_HOST}/v1"
+# Historical log rows count toward the same session across the endpoint migration.
+PIRTEN_LOG_HOSTS = (PIRTEN_HOST, "free.pirten.com")
 DEFAULT_REQUEST_THRESHOLD = 78
 DEFAULT_TOKEN_THRESHOLD = 180_000
 CONTINUE_MODES = ("off", "user", "normal", "both")
@@ -289,10 +293,51 @@ def set_continuation(home, mode, on_stop, auto=None, during=None, limit=None, sc
                 auto_handoff=auto_scope(home, Path.cwd()))
 
 
+def error_text(error):
+    """For local classification only. Keep provider payloads out of reports and state."""
+    if isinstance(error, dict):
+        return " ".join(str(error[k]) for k in ("code", "type", "message", "status", "status_code")
+                        if isinstance(error.get(k), (str, int))).strip()
+    return error.strip() if isinstance(error, str) else ""
+
+
 def limit_error(error):
-    return isinstance(error, str) and bool(re.search(
+    return bool(re.search(
         r"累计调用已达\s*100\s*次上限|额度(?:已)?(?:耗尽|用完)|insufficient_quota|"
-        r"quota (?:has been )?exhausted|usage limit (?:has been )?reached", error, re.I))
+        r"quota (?:has been )?exhausted|usage limit (?:has been )?reached", error_text(error), re.I))
+
+
+def outcome(value):
+    return value.strip().casefold().removeprefix("response.") if isinstance(value, str) else ""
+
+
+CANCELLED = ("cancelled", "canceled", "aborted")
+FAILED = (*CANCELLED, "failed", "error", "incomplete", "disconnected", "interrupted", "timeout")
+
+
+def clean_route(row):
+    """An HTTP 200 can be followed by a stream error, even after output started."""
+    return (row.get("status") == 200 and row.get("upstream_status", 200) == 200
+            and not row.get("err") and outcome(row.get("stop")) not in FAILED)
+
+
+def session_rows(path, tid):
+    """Use the same bounded, read-only route window for the Hook and diagnostics."""
+    key = tid.encode("ascii")
+    with path.open("rb") as stream:
+        size = stream.seek(0, 2)
+        stream.seek(max(0, size - 16 * 1024 * 1024))
+        for line in stream:
+            if key not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if (isinstance(row, dict) and row.get("provider") in ("pirten", "pirten-fix")
+                    and row.get("host") in PIRTEN_LOG_HOSTS and row.get("ep") == "/v1/responses"
+                    and tid in (row.get("native_session"), row.get("session"))):
+                yield row
 
 
 class Routes(NamedTuple):
@@ -303,6 +348,8 @@ class Routes(NamedTuple):
     last_status: object
     upstream_200: int
     last_ok: object = None
+    root_ok: object = None
+    stream_errors: int = 0
 
 
 def pirten_route(usage, model):
@@ -312,47 +359,41 @@ def pirten_route(usage, model):
     try:
         providers = json.loads(usage.with_name("providers.json").read_bytes())["providers"]
         matches = [p for p in providers if p.get("id") == model.split("/", 1)[0]]
-        return len(matches) == 1 and matches[0].get("responses") in (
-            "https://free.pirten.com/v1", "https://free.pirten.com/v1/")
+        return (len(matches) == 1 and not matches[0].get("off")
+                and matches[0].get("responses") in (PIRTEN_BASE, PIRTEN_BASE + "/"))
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return False
 
 
-def usage_stats(path, tid):
+def usage_stats(path, tid, model=None):
     """Read only this thread's route outcomes. Never store error text or request bodies."""
-    total = success = upstream_200 = 0
+    total = success = upstream_200 = stream_errors = 0
     limited = False
-    last = last_ok = None
-    key = tid.encode("ascii")
+    last = last_ok = root_ok = None
+    provider, _, alias = (model or "").partition("/")
     try:
-        with path.open("rb") as src:
-            size = src.seek(0, 2)
-            src.seek(max(0, size - 16 * 1024 * 1024))
-            for line in src:
-                if key not in line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if (not isinstance(row, dict) or row.get("provider") not in ("pirten", "pirten-fix")
-                        or row.get("host") != "free.pirten.com" or row.get("ep") != "/v1/responses"
-                        or tid not in (row.get("native_session"), row.get("session"))):
-                    continue
-                total += 1
-                last = row.get("status")
-                if row.get("upstream_status") == 200:
-                    upstream_200 += 1
-                # HTTP headers alone do not prove a streamed response completed.
-                last_ok = (last == 200 and row.get("upstream_status", 200) == 200
-                           and not row.get("err") and row.get("stop") not in
-                           ("failed", "error", "cancelled", "canceled", "incomplete"))
-                if last_ok:
-                    success += 1
-                limited = limited or limit_error(row.get("err"))
+        for row in session_rows(path, tid):
+            total += 1
+            last = row.get("status")
+            upstream_200 += int(row.get("upstream_status") == 200)
+            last_ok = clean_route(row)
+            success += int(last_ok)
+            stream_errors += int(not last_ok and last == 200 and row.get("upstream_status", 200) == 200)
+            limited = limited or limit_error(row.get("err"))
+            if ((row.get("native_session") or row.get("session")) == tid
+                    and row.get("kind") not in ("subagent", "compaction")
+                    and (not model or (row["provider"] == provider and row.get("model") in (alias, model)))):
+                root_ok = last_ok
     except OSError:
         pass
-    return Routes(total, success, total - success, limited, last, upstream_200, last_ok)
+    return Routes(total, success, total - success, limited, last, upstream_200, last_ok, root_ok, stream_errors)
+
+
+def route_incomplete(state, routes, model):
+    """A separate route guard cannot clear failed_turn or grant permission to dispatch."""
+    if routes.root_ok is not None:
+        return not routes.root_ok
+    return bool(model and state.get("route_failure_model") == model)
 
 
 def reconcile_routes(state, routes, event_turn=None):
@@ -472,7 +513,7 @@ def delegation(home, cwd, tid, transcript):
     old = json.loads(row[0])
     parent = attr["parent_turn_id"]
     # Match a bound worker to its actual App creation event and lead.
-    if creation[match.end():].startswith("$magpie-handoff 执行独立任务 "):
+    if creation[match.end():].startswith(("$pirten-handoff 执行独立任务 ", "$magpie-handoff 执行独立任务 ")):
         ref = old.get("follow")
         if (not ref or not ID.fullmatch(parent) or ref["turn"] != parent or ref["model"] != model
                 or old.get("disable_auto") or old.get("active_subagents") or old.get("hard_stop")
@@ -503,7 +544,9 @@ def delegation(home, cwd, tid, transcript):
     sha = old["reserved_digest"]
     if (note.stat().st_size > 100_000 or digest(note.read_bytes()) != sha
             or note.with_suffix(".claimed").read_text(encoding="ascii").strip() != tid
-            or not creation[match.end():].startswith(f"请用 $magpie-handoff 核对交接文件「{note}」。 SHA256={sha}。")):
+            or not creation[match.end():].startswith((
+                f"请用 $pirten-handoff 核对交接文件「{note}」。 SHA256={sha}。",
+                f"请用 $magpie-handoff 核对交接文件「{note}」。 SHA256={sha}。"))):
         return None
     return dict(delegated_turn=turn, delegated_model=model, delegated_from=source,
                 handoff_depth=old.get("handoff_depth", 0) + 1)
@@ -664,14 +707,17 @@ def session_state(folder, legacy, approval=None, mode=DEFAULT_CONTINUE_MODE, on_
         if not approval and usage is not None:
             if home:
                 result.update(hook_failures(home, folder.name))
-            routes = usage_stats(usage, folder.name)
+            model = state.get("user_model") or state.get("delegated_model") or state.get("root_model")
+            routes = usage_stats(usage, folder.name, model)
             reconcile_routes(state, routes)
+            result.update(route_incomplete=route_incomplete(state, routes, model), stream_errors=routes.stream_errors)
             result["route_gap"] = max(0, routes.total - result["hook_requests"])
             result.update(route_requests=state.get("successful", 0) + state.get("errors", 0),
                           verified_requests=max(routes.total, result.get("identified_hook_requests", 0)),
                           upstream_200=routes.upstream_200 if routes.total else None,
                           hard_stop=bool(state.get("hard_stop")))
-            if state.get("hard_stop") or state["n"] >= request_threshold or state["tokens"] >= token_threshold:
+            if (state.get("hard_stop") or result["route_incomplete"] or state.get("failed_turn")
+                    or state["n"] >= request_threshold or state["tokens"] >= token_threshold):
                 result["recovery_link"] = new_chat_from_thread(Path.cwd(), folder.name)
         if approval:
             ensure_external_state(home, Path.cwd())
@@ -927,6 +973,10 @@ def dispatch(home, folder, note, sha256, target=None):
                 live = live_composer(home, folder.name, Path(state["recovery_transcript"]), Path.cwd())
                 if live[:2] != (state["recovered_turn"], state["recovered_model"]):
                     raise ValueError("恢复登记后的当前轮次不再匹配")
+            model = state.get("user_model") or state.get("delegated_model") or state.get("recovered_model")
+            routes = usage_stats(Path.home()/".config/magpie/usage.jsonl", folder.name, model)
+            if routes.limited or route_incomplete(state, routes, model):
+                raise ValueError("检测到额度限制或主会话路由异常，保留交接记录，先核实原会话和最新进度")
             verify_mission_dispatch(home, folder, state, checked)
             state.update(handoff_state="reserved", reserved_note=note.name, reserved_digest=sha256)
         db.execute("UPDATE state SET data=? WHERE id=1", (json.dumps(state),))
@@ -998,7 +1048,7 @@ def scope(root, relative):
 
 def prompt_for(note, expected=None):
     guard = f" SHA256={expected}。" if expected else ""
-    return (f"请用 $magpie-handoff 核对交接文件「{note}」。" + guard +
+    return (f"请用 $pirten-handoff 核对交接文件「{note}」。" + guard +
             "先读取当前会话适用的全局 AGENTS.md、项目规则和用户点名的 Skills。"
             "只读校验通过后，重新读取交接摘要中「已启用 Skills」列出且仍适用的 Skill。"
             "开发任务按项目规则使用 local-dev-flow，涉及界面时再使用 ui-design-toolkit。"
@@ -1013,7 +1063,7 @@ def new_chat(cwd, note, expected=None):
     # Short ASCII reference for manual prefill. Automatic dispatch still uses
     # the full checked prompt_for(), including the absolute path and SHA256.
     note = Path(note)
-    prompt = f"$magpie-handoff resume --ref {note.parent.name}/{note.stem}"
+    prompt = f"$pirten-handoff resume --ref {note.parent.name}/{note.stem}"
     if expected:
         prompt += f" --sha256 {expected}"
     query = urlencode({"path": str(cwd), "prompt": prompt}, quote_via=quote, safe="/$")
@@ -1034,7 +1084,7 @@ def new_chat_from_thread(cwd, source):
     """Build a recovery link when the old chat stopped before saving a note."""
     if not ID.fullmatch(source):
         raise ValueError("缺少有效的旧会话 ID")
-    prompt = f"$magpie-handoff resume codex://threads/{source}"
+    prompt = f"$pirten-handoff resume codex://threads/{source}"
     query = urlencode({"path": str(Path(cwd).resolve()), "prompt": prompt}, quote_via=quote, safe="")
     return "codex://threads/new?" + query
 
@@ -1223,6 +1273,7 @@ def main():
                     result.update(hook_failures(home, source))
                     routes = usage_stats(Path.home() / ".config/magpie/usage.jsonl", source)
                     result.update(route_requests=routes.total, successful_requests=routes.successful,
+                                  route_incomplete=routes.root_ok is False, stream_errors=routes.stream_errors,
                                   route_gap=routes.total, errors=routes.errors, hard_stop=routes.limited,
                                   requests_remaining=max(0, result["request_threshold"] - routes.total))
                 diag = diagnostic_module()

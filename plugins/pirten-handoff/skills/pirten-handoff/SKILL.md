@@ -1,9 +1,9 @@
 ---
-name: magpie-handoff
+name: pirten-handoff
 description: 在 Codex 中保存或核对 Magpie、Pirten 交接，按指定文件或 codex://threads/ 链接续接旧任务，或按用户要求编排多项需求、持续分轮审查并记录验收证据。可单独运行或配合 Pirten 桌面 Hook。普通“继续”和供应商配置不触发。
 ---
 
-# Magpie 会话交接
+# Pirten 会话交接
 
 分清用户要保存、只读验收，还是实际接手。只处理当前项目和明确指定的那份交接。脚本 `scripts/relay.py` 位于本 Skill 目录，调用时用绝对路径，当前目录保持为 App 的项目根目录。使用 Python 3.9+，命令加 `-X utf8 -I -B`。
 
@@ -19,11 +19,11 @@ description: 在 Codex 中保存或核对 Magpie、Pirten 交接，按指定文�
 
 ## 短链接接手
 
-收到 $magpie-handoff resume --ref <来源会话ID>/<交接ID> 时，按下方“核对与续接”执行。先读当前全局、项目规则和点名的 Skills。在 App 根用本 Skill 的 relay.py check --ref <原引用> 只读核对，附有 --sha256 时一并传入。只认返回的 file 和 sha256，不猜路径、不选最新文件。读回适用 Skills，复核原始用户要求、目录、实际状态及旧会话和子代理停写后，再用同一引用和校验值加 --claim。遇到在途标记须按“执行中的任务移交”使用返回的绝对路径执行 mission.py resume。继续首个未完成操作，沿用原授权，校验失败停止写入。只有 codex://threads/ 链接时按下方旧会话流程处理。
+旧名称 $magpie-handoff 的交接链接仍可核对，沿用原状态目录。收到 $pirten-handoff resume --ref <来源会话ID>/<交接ID> 时，按下方“核对与续接”执行。先读当前全局、项目规则和点名的 Skills。在 App 根用本 Skill 的 relay.py check --ref <原引用> 只读核对，附有 --sha256 时一并传入。只认返回的 file 和 sha256，不猜路径、不选最新文件。读回适用 Skills，复核原始用户要求、目录、实际状态及旧会话和子代理停写后，再用同一引用和校验值加 --claim。遇到在途标记须按“执行中的任务移交”使用返回的绝对路径执行 mission.py resume。继续首个未完成操作，沿用原授权，校验失败停止写入。只有 codex://threads/ 链接时按下方旧会话流程处理。
 
 ## 只有旧会话链接时
 
-自动 Hook 只适用于经 Magpie 使用本机受支持 Pirten 地址的 Codex Desktop 会话。其他 API 不启用自动流程。单独使用本 Skill 时按用户要求手动核对和编排，不创建任何探测会话。
+自动 Hook 只适用于经 Magpie 使用本机指向 https://api.pirten.com/v1 的 pirten 或 pirten-fix 路由的 Codex Desktop 会话。其他 API 不启用自动流程。单独使用本 Skill 时按用户要求手动核对和编排，不创建任何探测会话。
 
 用 App 的 `read_thread` 读取指定会话，必要时按 `nextItemCursor` 补读到用户原始要求和最近决定。上轮若又是续接，只沿明确引用追溯缺少的目标和授权。确认旧会话已停止写入，重读当前规则与适用的 Skills，核对实际目录、未提交改动和验证结果，接着做首个未完成步骤。没有指定交接文件时，不执行文件接手、不猜测最新摘要，不把历史助手的承诺当作用户授权。
 

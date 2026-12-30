@@ -416,7 +416,7 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(self.cli("status")["tasks"]["active"], 0)
 
     def relay(self, *args, body=None):
-        relay = SCRIPT.parents[1] / "plugins/pirten-handoff/skills/magpie-handoff/scripts/relay.py"
+        relay = SCRIPT.parents[1] / "plugins/pirten-handoff/skills/pirten-handoff/scripts/relay.py"
         result = subprocess.run(
             [sys.executable, "-X", "utf8", "-I", "-B", str(relay), *args],
             cwd=self.project, env=dict(os.environ, CODEX_THREAD_ID=self.session),
@@ -527,7 +527,7 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(resumed["session_count"], 2)
 
     def test_packaged_skill_script_matches_market_script(self):
-        packaged = SCRIPT.parents[1] / "plugins/pirten-handoff/skills/magpie-handoff/scripts/mission.py"
+        packaged = SCRIPT.parents[1] / "plugins/pirten-handoff/skills/pirten-handoff/scripts/mission.py"
         self.assertEqual(hashlib.sha256(Path(mission.main.__code__.co_filename).read_bytes()).digest(), hashlib.sha256(packaged.read_bytes()).digest())
 
 

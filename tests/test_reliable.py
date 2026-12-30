@@ -32,7 +32,7 @@ class Reliable(unittest.TestCase):
         self.addCleanup(self.f.doCleanups)
         self.f.relay("config", "--continue-mode", "both", "--continue-on-stop", "bounded",
                      "--continue-during", "all", "--auto-handoff", "all")
-        self.script = fixture.path.parents[1]/"skills/magpie-handoff/scripts/mission.py"
+        self.script = fixture.path.parents[1]/"skills/pirten-handoff/scripts/mission.py"
 
     def task(self, *args, ok=True):
         f = self.f
@@ -42,6 +42,96 @@ class Reliable(unittest.TestCase):
                              cwd=f.cwd, capture_output=True, timeout=10)
         self.assertEqual(int(not ok), res.returncode, res.stderr.decode())
         return json.loads(res.stdout if ok else res.stderr)
+
+    def test_outage_incomplete_failures_and_structured_quota_never_unlock_stop(self):
+        for status, error, reason in [
+                ("incomplete", None, "unknown"), ("success", "unexpected EOF", "transient"),
+                ("failed", {"message":"connection was forcibly closed by the remote host"}, "transient"),
+                ("error", {"code":"insufficient_quota", "message":"PRIVATE"}, "quota"),
+                ("completed", {"code":"unauthorized", "message":"EOF"}, "permanent"),
+                ("response.failed", {"message":"unexpected EOF"}, "transient")]:
+            with self.subTest(status=status, reason=reason):
+                state = dict(n=1)
+                observe(state, dict(turn_id="t", model="m", request_id="r", status=status, error=error))
+                self.assertEqual("t", state.get("failed_turn"))
+                self.assertEqual(reason, state["last_failure"]["reason"])
+                self.assertNotIn("PRIVATE", str(state))
+        f = self.f
+        f.send(prompt="继续")
+        result = f.count(100, status="failed", error={"code":"insufficient_quota", "message":"PRIVATE"})
+        self.assertTrue(f.read_state()["hard_stop"])
+        self.assertIn("上限", result["systemMessage"])
+        self.assertNotIn("PRIVATE", str(result))
+
+    def test_outage_late_lower_attempt_and_old_tool_cannot_disturb_the_new_turn(self):
+        f = self.f
+        f.send(prompt="继续")
+        old = f.turn
+        f.turn = str(uuid4())
+        f.send(prompt="继续")
+        key = str(uuid4())
+        f.count(180000, key, 3, status="completed")
+        f.count(0, key, 2, status="failed", error="unexpected EOF")
+        f.count(5, turn_id=old, status="failed", error="unexpected EOF")
+        self.assertEqual({}, f.send("PostToolUse", turn_id=old))
+        self.assertEqual({}, f.send("Stop", turn_id=old, last_assistant_message="仍有工作"))
+        state = f.read_state()
+        self.assertEqual(180000, state["tokens"])
+        self.assertNotIn("failed_turn", state)
+        self.assertNotIn("asked", state)
+        self.assertEqual(3, state["n"])
+        self.assertIn("create_thread", str(f.send("PostToolUse")))
+
+    def test_outage_route_only_failure_delays_offer_and_stop_without_spending_credit(self):
+        f = self.f
+        f.send(prompt="请继续")
+        row = dict(provider="pirten-fix", host="free.pirten.com", ep="/v1/responses", model="test",
+                   native_session=f.session, status=200, upstream_status=200)
+        f.log.write_text(json.dumps(dict(row, err="unexpected EOF PRIVATE")), encoding="utf8")
+        f.count(120, status="completed")
+        self.assertNotIn("decision", f.send("Stop", last_assistant_message="仍有检查工作"))
+        f.count(180000, status="completed")
+        for other in (dict(model="other"), dict(provider="pirten"), dict(kind="subagent"),
+                      dict(native_session=str(uuid4()), session=f.session), dict(stop="incomplete")):
+            with f.log.open("a", encoding="utf8") as stream:
+                stream.write("\n" + json.dumps(dict(row, **other)))
+            self.assertNotIn("create_thread", str(f.send("PostToolUse")))
+            self.assertNotIn("asked", f.read_state())
+        self.assertNotIn("last_failure", f.read_state())
+        with f.log.open("a", encoding="utf8") as stream:
+            stream.write("\n" + json.dumps(dict(row, stop="completed")))
+        self.assertIn("create_thread", str(f.send("PostToolUse")))
+        self.assertEqual({}, f.send("PostToolUse"))
+
+    def test_outage_dispatch_rechecks_log_without_replaying_an_uncertain_send(self):
+        f = self.f
+        f.send(prompt="请核验编排进度和剩余工作")
+        f.count(180000, status="completed")
+        self.assertIn("create_thread", str(f.send("PostToolUse")))
+        note = f.home / "progress.md"
+        note.write_text("\n".join("- "+k+"　按实际进度核对" for k in fixture.h.FIELDS + fixture.h.CONTEXT_FIELDS),
+                        encoding="utf8")
+        saved = f.relay("save", "--summary", str(note), "--require-context")
+        args = ("--file", saved["file"], "--sha256", saved["sha256"])
+        log = f.home / ".config/magpie/usage.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        row = dict(provider="pirten-fix", host="api.pirten.com", ep="/v1/responses",
+                   session=f.session, model="test", status=200, upstream_status=200)
+        bad = json.dumps(dict(row, err="unexpected EOF PRIVATE"))
+        log.write_text(bad, encoding="utf8")
+        f.relay("dispatch", *args, ok=False)
+        status = f.relay("doctor")
+        self.assertIn("route_incomplete", status["auto_blockers"])
+        self.assertIn("recovery_link", status)
+        self.assertEqual("offered", status["handoff_state"])
+        self.assertNotIn("PRIVATE", str(status))
+        log.write_text(bad+"\n"+json.dumps(row), encoding="utf8")
+        self.assertEqual("reserved", f.relay("dispatch", *args)["handoff_state"])
+        with log.open("a", encoding="utf8") as stream:
+            stream.write("\n" + bad)
+        f.relay("dispatch", *args, ok=False)
+        target = str(uuid4())
+        self.assertEqual(target, f.relay("dispatch", *args, "--created", target)["target_thread"])
 
     def test_retry_recovers_once_then_handoff(self):
         f = self.f
@@ -385,6 +475,24 @@ class Reliable(unittest.TestCase):
                 out.write("\n"+json.dumps(dict(type="event_msg",payload=dict(type="turn_aborted"))))
             with self.assertRaises(ValueError):relay.live_composer(f.home,f.session,f.transcript,f.cwd)
 
+    def test_pirten_api_requires_unique_enabled_alias_and_exact_endpoint(self):
+        f = self.f
+        for alias in ("pirten", "pirten-fix"):
+            model = alias + "/test"
+            for suffix in ("", "/"):
+                item = dict(id=alias, responses="https://api.pirten.com/v1" + suffix)
+                f.providers.write_text(json.dumps(dict(providers=[item])))
+                self.assertTrue(relay.pirten_route(f.log, model))
+                for bad in ([item, item], [dict(item, off=True)], [dict(item, id="other")]):
+                    f.providers.write_text(json.dumps(dict(providers=bad)))
+                    self.assertFalse(relay.pirten_route(f.log, model))
+            for url in ("pirten", "api.pirten.com", "https://api.pirten.com", "http://api.pirten.com/v1",
+                        "https://api.pirten.com/v2", "https://api.pirten.com/v1?x", "https://api.pirten.com/v1//",
+                        "https://api.pirten.com.invalid/v1", "https://api.pirten.com@other.invalid/v1",
+                        "https://free.pirten.com/v1"):
+                f.providers.write_text(json.dumps(dict(providers=[dict(id=alias, responses=url)])))
+                self.assertFalse(relay.pirten_route(f.log, model), url)
+
     def test_route_guard_for_all_events_and_provider_switch(self):
         f = self.f
         for event in relay.diagnostic_module().EVENTS:
@@ -561,6 +669,33 @@ class Reliable(unittest.TestCase):
         status = f.relay("doctor")
         self.assertEqual({"runtime": version, "installed": newer, "status": "version_mismatch",
                           "action": "reload_host"}, status["version_check"])
+
+    def test_live_upgrade_requires_sole_current_turn_and_fresh_desktop_process(self):
+        f = self.f
+        previous = f.home / version
+        for name in (".codex-plugin/plugin.json", "hooks/hooks.json", "hooks/handoff.py"):
+            (previous / name).parent.mkdir(parents=True, exist_ok=True)
+            (previous / name).write_bytes((fixture.path.parents[1] / name).read_bytes())
+        with closing(sqlite3.connect(f.home/"thread_history_1.sqlite")) as db, db:
+            db.execute("CREATE TABLE thread_turns(thread_id, turn_id, started_at, status, rollout_ordinal)")
+            db.execute("INSERT INTO thread_turns VALUES(?,?,100,'inProgress',1)", (f.session, f.turn))
+        args = (f.home, previous, f.session)
+        with patch.dict(os.environ, CODEX_THREAD_ID=f.session), patch.object(upgrade.time, "time", return_value=170), \
+             patch.object(upgrade, "running_sessions", return_value=[f.session]) as active, \
+             patch.object(upgrade, "observe_hook", return_value=dict(server=42, started=165)) as observed:
+            with self.assertRaises(ValueError):
+                upgrade.live_evidence(*args, {f.session: "0.5.0"})
+            active.return_value = [f.session, "other"]
+            with self.assertRaises(ValueError):
+                upgrade.live_evidence(*args, {f.session: None})
+            observed.assert_not_called()
+            active.return_value = [f.session]
+            proof = upgrade.live_evidence(*args, {f.session: None})
+            self.assertEqual((version, 42, f.turn), (proof["version"], proof["server"], proof["turn"]))
+            for stamp in (99, 101, 171):
+                observed.return_value = dict(server=42, started=stamp)
+                with self.assertRaises(ValueError):
+                    upgrade.live_evidence(*args, {f.session: None})
 
     def test_release_preview_binds_cache_source_and_running_version(self):
         f = self.f

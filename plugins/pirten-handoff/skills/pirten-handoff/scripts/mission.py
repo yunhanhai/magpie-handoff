@@ -853,7 +853,7 @@ def _skill_dir():
     root = Path(__file__).resolve().parents[1]
     if (root / "SKILL.md").is_file() and (root / "scripts/relay.py").is_file():
         return root
-    return root / "plugins/pirten-handoff/skills/magpie-handoff"
+    return root / "plugins/pirten-handoff/skills/pirten-handoff"
 
 
 def _prompt(state, task, token_file=None):
@@ -870,7 +870,7 @@ def _prompt(state, task, token_file=None):
         binding += (f" --token-file {_ps_quote(token_file)}" if token_file
                     else " --token $env:MISSION_TOKEN")
     return (
-        f"请用 $magpie-handoff 继续任务编排 {state['id']}。\n"
+        f"请用 $pirten-handoff 继续任务编排 {state['id']}。\n"
         f"如有同名 Skill，核实来源后读取本次编排对应的 {_skill_dir() / 'SKILL.md'}。\n"
         f"目标项目：{state['project']}\n"
         f"总目标：{state['objective']}\n"
@@ -1391,7 +1391,7 @@ def assign(args):
         _, task = _select_work(state, review, args)
         common = f"--project {_ps_quote(state['project'])} --id {state['id']}"
         assignment = uuid4().hex
-        prompt = (f"$magpie-handoff 执行独立任务 {state['id']}/{task['id']}。主会话 {args.session}。"
+        prompt = (f"$pirten-handoff 执行独立任务 {state['id']}/{task['id']}。主会话 {args.session}。"
                   f"先核对项目规则、授权和 {_skill_dir() / 'SKILL.md'}，在 App 根核对 "
                   f"mission.py status {common} --verbose。按主任务编排流程绑定 "
                   f"bind {common} --task {task['id']} --session $env:CODEX_THREAD_ID "

@@ -37,7 +37,7 @@ class Hooks(unittest.TestCase):
         self.log = self.home / "usage.jsonl"
         self.providers = self.log.with_name("providers.json")
         self.providers.write_text(json.dumps(dict(providers=[
-            dict(id=key, responses="https://free.pirten.com/v1") for key in ("pirten", "pirten-fix")
+            dict(id=key, responses="https://api.pirten.com/v1") for key in ("pirten", "pirten-fix")
         ])), encoding="utf8")
         self.session = str(uuid4())
         self.turn = str(uuid4())
@@ -58,8 +58,9 @@ class Hooks(unittest.TestCase):
         return h.handle({**event, **values}, self.home, self.legacy, self.log)
 
     def relay(self, *args, ok=True, cwd=None):
-        script = path.parents[1] / "skills/magpie-handoff/scripts/relay.py"
-        env = dict(os.environ, CODEX_HOME=str(self.home), CODEX_THREAD_ID=self.session)
+        script = path.parents[1] / "skills/pirten-handoff/scripts/relay.py"
+        env = dict(os.environ, CODEX_HOME=str(self.home), CODEX_THREAD_ID=self.session,
+                   HOME=str(self.home), USERPROFILE=str(self.home))
         r = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(script), *args],
                            cwd=cwd or self.cwd, env=env, capture_output=True, timeout=10)
         self.assertEqual(int(not ok), r.returncode, r.stderr.decode())
@@ -248,6 +249,15 @@ class Hooks(unittest.TestCase):
         args = ("dispatch", "--file", str(note), "--sha256", saved["sha256"])
         self.assertEqual("reserved", self.relay(*args)["handoff_state"])
         self.relay(*args, ok=False)
+
+    def test_pre_rename_delegation_keeps_the_original_receipt_checks(self):
+        note = self.claimed_delegation()
+        original = self.transcript.read_text(encoding="utf8")
+        self.assertIn("$pirten-handoff", original)
+        self.transcript.write_text(original.replace("$pirten-handoff", "$magpie-handoff"), encoding="utf8")
+        self.assertTrue(h.verified_delegation(self.home, self.cwd, self.session, self.transcript))
+        note.with_suffix(".claimed").write_text(str(uuid4()), encoding="ascii")
+        self.assertFalse(h.verified_delegation(self.home, self.cwd, self.session, self.transcript))
 
     def test_delegation_stop_checks_receipt_and_new_turn(self):
         note = self.claimed_delegation()
@@ -467,7 +477,7 @@ class Hooks(unittest.TestCase):
         self.assertEqual(str(note.parent), self.relay("status")["directory"])
         self.assertFalse(self.legacy.exists())
         ref = f"{self.session}/{self.turn}"
-        self.assertEqual([f"$magpie-handoff resume --ref {ref}"], params["prompt"])
+        self.assertEqual([f"$pirten-handoff resume --ref {ref}"], params["prompt"])
         self.assertTrue(params["prompt"][0].isascii())
         self.assertNotIn("%E", url.split("&prompt=")[1])
         self.assertFalse(note.exists())

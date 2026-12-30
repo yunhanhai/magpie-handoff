@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "plugins/pirten-handoff/skills/magpie-handoff/scripts/relay.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "plugins/pirten-handoff/skills/pirten-handoff/scripts/relay.py"
 SUMMARY = """- 目标与验收　运行两个独立会话
 - 已做改动　仅更新了测试说明
 - 验证结果　没有运行外部服务
@@ -52,7 +52,7 @@ class Relay(unittest.TestCase):
         query = parse_qs(urlparse(saved["link"]).query)
         self.assertEqual([str(self.project)], query["path"])
         ref = f"{self.source}/{Path(saved['file']).stem}"
-        self.assertEqual([f"$magpie-handoff resume --ref {ref} --sha256 {saved['sha256']}"], query["prompt"])
+        self.assertEqual([f"$pirten-handoff resume --ref {ref} --sha256 {saved['sha256']}"], query["prompt"])
         self.assertTrue(query["prompt"][0].isascii())
         self.assertNotIn("%E", saved["link"].split("&prompt=")[1])
         via_link = self.cli("check", "--ref", ref, "--sha256", saved["sha256"], thread=self.target)

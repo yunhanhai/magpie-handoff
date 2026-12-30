@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 PLUGIN = Path(__file__).resolve().parents[1] / "plugins/pirten-handoff"
-sys.path[:0] = [str(PLUGIN / "skills/magpie-handoff/scripts"), str(PLUGIN / "hooks")]
+sys.path[:0] = [str(PLUGIN / "skills/pirten-handoff/scripts"), str(PLUGIN / "hooks")]
 import relay
 from runtime import CANCEL, PERMANENT, TRANSIENT
 
@@ -19,12 +19,13 @@ def http_code(value):
     return value if type(value) is int and 100 <= value <= 599 else None
 
 
-def failure_reason(code, upstream, error):
-    text = error if isinstance(error, str) else ""
+def failure_reason(code, upstream, error, stop=None):
+    text = relay.error_text(error)
+    terminal = relay.outcome(stop)
     codes = {code, upstream}
     if relay.limit_error(text):
         return "quota"
-    if CANCEL.search(text):
+    if CANCEL.search(text) or terminal in relay.CANCELLED:
         return "cancelled"
     if re.search(r"\b(?:certificate|x509)\b|证书", text, re.I):
         return "permanent_certificate"
@@ -32,50 +33,37 @@ def failure_reason(code, upstream, error):
         return "permanent"
     if 499 in codes:
         return "client_closed"
-    if codes & {408, 502, 503, 504} or TRANSIENT.search(text):
+    if codes & {408, 502, 503, 504} or TRANSIENT.search(text) or terminal in ("timeout", "disconnected"):
         return "transient_eof" if re.search(r"\beof\b", text, re.I) else "transient"
+    if terminal in relay.FAILED:
+        return "stream_incomplete"
     return "unknown"
-
-
-def session_rows(path, tid):
-    """Match relay's 16 MiB window. Do not return other providers' or other chats' data."""
-    key = tid.encode("ascii")
-    with path.open("rb") as stream:
-        size = stream.seek(0, 2)
-        stream.seek(max(0, size - 16 * 1024 * 1024))
-        for line in stream:
-            if key not in line:
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if (isinstance(row, dict) and row.get("provider") in ("pirten", "pirten-fix")
-                    and row.get("host") == "free.pirten.com" and row.get("ep") == "/v1/responses"
-                    and tid in (row.get("native_session"), row.get("session"))):
-                yield row
 
 
 def route_health(path, tid, status):
     """HTTP success never clears a Hook failure or proves a same-turn retry."""
-    total = errors = 0
+    total = errors = stream_errors = trailing = longest = 0
     counts = Counter()
     failure = failed_stream = None
     try:
-        for total, row in enumerate(session_rows(path, tid), 1):
+        for total, row in enumerate(relay.session_rows(path, tid), 1):
             code = http_code(row.get("status"))
             upstream = http_code(row.get("upstream_status"))
-            stream = (row.get("provider"), row.get("model"), row.get("kind"),
+            stream = (row.get("provider"), row.get("model"), row.get("kind"), row.get("request_type"),
                       row.get("native_session") or row.get("session"))
-            if code == 200 and row.get("upstream_status", 200) == 200:
+            if relay.clean_route(row):
+                trailing = 0
                 if (failure and failure["later_success_at"] is None and stream == failed_stream
                         and stream[1] and stream[-1] == tid):
                     failure["later_success_at"] = total
                 continue
             errors += 1
+            stream_errors += int(code == 200 and row.get("upstream_status", 200) == 200)
+            trailing += 1
+            longest = max(longest, trailing)
             failed_stream = stream
             failure = dict(at=total, status=code, upstream_status=upstream,
-                           reason=failure_reason(code, upstream, row.get("err")), later_success_at=None)
+                           reason=failure_reason(code, upstream, row.get("err"), row.get("stop")), later_success_at=None)
             counts[failure["reason"]] += 1
             try:
                 failure["time"] = datetime.fromisoformat(row.get("t")).isoformat()
@@ -87,6 +75,7 @@ def route_health(path, tid, status):
     scope = ("matching_counts" if matches else "partial_or_changed") if total else "no_rows"
     seen = status.get("identified_hook_requests")
     return dict(scope=scope, rows=total, errors=errors, by_reason=dict(counts), last_failure=failure,
+                stream_errors=stream_errors, longest_error_run=longest, trailing_errors=trailing,
                 routes_minus_identified=total - seen if matches and seen is not None else None)
 
 

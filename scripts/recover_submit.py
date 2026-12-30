@@ -107,10 +107,10 @@ def installed_plugin(home, plugin):
             require(hashlib.sha256((installed / name).read_bytes()).hexdigest() == expected,
                     "旧版安装副本和已核对的版本不一致")
     else:
-        files = list(REVIEWED_041)
-        if (plugin / "skills/magpie-handoff/scripts/mission.py").exists():
-            files.append("skills/magpie-handoff/scripts/mission.py")
-        for name in ("hooks/runtime.py", "skills/magpie-handoff/scripts/diagnostics.py"):
+        skill = "magpie-handoff" if version == "0.4.2" else "pirten-handoff"
+        files = [name.replace("skills/magpie-handoff/", f"skills/{skill}/") for name in REVIEWED_041]
+        for name in ("hooks/runtime.py", *(f"skills/{skill}/scripts/{script}.py"
+                                          for script in ("mission", "diagnostics", "coordinator"))):
             if (plugin / name).exists():
                 files.append(name)
         for name in files:

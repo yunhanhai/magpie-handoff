@@ -112,8 +112,10 @@ def blockers(result, state, turn, task):
         reasons.append("unverified_turn")
     if turn and not (state.get("user_model") or state.get("delegated_model") or state.get("recovered_model")):
         reasons.append("plan_or_missing_model")
-    if state.get("hard_stop"):
+    if state.get("hard_stop") or result.get("hard_stop"):
         reasons.append("quota")
+    if result.get("route_incomplete"):
+        reasons.append("route_incomplete")
     if state.get("disable_auto"):
         reasons.append("disabled")
     if state.get("active_subagents"):
@@ -244,7 +246,8 @@ def report(result, home, folder, host=None, advice=None):
         result["stop_blockers"].append(result["stop_reason"])
     result["recovery_action"] = ("review_/hooks" if result["host_ready"] is False else
         "load_fresh_session_and_verify_events" if result["lifecycle"] != "current" else
-        "check_latest_failure" if "failed_turn" in reasons else None)
+        "check_latest_failure" if "failed_turn" in reasons else
+        "inspect_interrupted_route" if "route_incomplete" in reasons else None)
 
 
 CORE_EVENTS = ("UserPromptSubmit", "PostModelRequest", "PostToolUse")
@@ -330,6 +333,9 @@ def doctor(result, folder, baseline=None, expected=None):
         actions.append("按事件核对失败后同类自然回调。提交缺失时用 read_thread 核实原话并保留手动接续")
     if gap and gap > 0:
         issues.append("route_ahead_of_identified")
+    if result.get("route_incomplete"):
+        issues.append("route_incomplete")
+        actions.append("最新主会话路由异常，核对原轮次、交接回执和实际文件。不能据此重发或确认完成")
     if expected and result.get("mission") != expected:
         issues.append("mission_link_missing" if not result.get("mission") else "mission_link_conflict")
         actions.append("用 mission.py status --verbose 核对所有者和当前轮次，缺失时用 relink，冲突时停止")

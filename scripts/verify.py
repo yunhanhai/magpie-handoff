@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = Path("plugins/pirten-handoff")
-SKILL = PLUGIN / "skills/magpie-handoff"
+SKILL = PLUGIN / "skills/pirten-handoff"
 # Pin the entire reviewed section, including prohibitions, not just a few keywords.
 POLICY = "## 真实模型请求与测试约束（永久生效）"
 POLICY_SHA256 = "353a27cf673197fe5f2790e170148af0399371f33e984af43bc3657220fba207"
@@ -36,6 +36,7 @@ threading time typing unittest unittest.mock urllib.parse uuid
 handoff mission relay runtime test_bounded test_handoff
 """.split())
 CHILD_CALLS = {
+    Path("scripts/upgrade.py"): ("run", "[str(shell), '-NoProfile', '-NonInteractive', '-File', str(observer), str(entry)]"),
     SKILL / "scripts/diagnostics.py": ("Popen", "[str(exe), 'app-server', '--stdio']"),
     SKILL / "scripts/relay.py": ("run", "['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', str(directory), *args]"),
     Path("scripts/diagnose.py"): ("run", "[sys.executable, '-X', 'utf8', '-I', '-B', relay.__file__, 'status']"),
