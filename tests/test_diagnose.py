@@ -59,6 +59,31 @@ class RouteDiagnostics(unittest.TestCase):
         self.assertEqual("caught_up", diagnose.compare_counts(after, one))
         self.assertEqual((1, 2), (after["errors"], after["hook_failures"]))
 
+    def test_reverse_gap_and_direction_changes_need_distinct_progress(self):
+        def sample(routes, seen):
+            return diagnose.observation(dict(identified_hook_requests=seen,
+                route_health=dict(scope="matching_counts", rows=routes, errors=0)))
+        base = sample(10, 12)
+        for now, result in ((base, "unchanged"), (sample(11, 13), "hook_still_ahead"),
+                            (sample(11, 14), "hook_widening"), (sample(11, 12), "hook_narrowing"),
+                            (sample(13, 12), "route_ahead"), (sample(13, 13), "caught_up")):
+            self.assertEqual(result, diagnose.compare_counts(now, base))
+
+    def test_history_rejects_ambiguous_and_inconsistent_observations(self):
+        path = self.home / "journal.json"
+        sample = diagnose.observation(dict(route_health=dict(scope="matching_counts", rows=2,
+            errors=1, trailing_errors=0, by_reason={"transient": 1})))
+        item = dict(utc="2026-01-01T00:00:00+00:00", comparison="insufficient", sample=sample)
+        for change in (dict(trailing_errors=2), dict(rows=0), dict(errors=0), dict(errors=True)):
+            path.write_text(json.dumps([dict(item, sample=dict(sample, **change))]), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                diagnose.read_history(path)
+        raw = json.dumps([item]).replace('"rows": 2', '"rows": 5, "rows": 2')
+        path.write_text(raw, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            diagnose.record(path, lambda: sample)
+        self.assertEqual(raw, path.read_text(encoding="utf-8"))
+
     def test_observation_has_strict_output_fields(self):
         record = diagnose.observation(dict(directory="PRIVATE", last_failure="PRIVATE",
             route_health=dict(scope="matching_counts", rows=1, errors=1,
@@ -91,6 +116,53 @@ class RouteDiagnostics(unittest.TestCase):
         self.assertEqual(1, len(history))
         self.assertEqual({"transient_eof": 1}, history[0]["sample"]["by_reason"])
         self.assertEqual("insufficient", history[0]["comparison"])
+
+    def test_brief_prioritizes_delivery_and_active_failures(self):
+        status = dict(auto_handoff="all", auto_blockers=["failed_turn", "offered"],
+                      handoff_state="offered", last_failure={"recovery": "awaiting_tool"},
+                      directory="PRIVATE", route_health={"scope": "no_rows"})
+        def brief(**changes):
+            value = diagnose.brief_status(dict(status, **changes))
+            self.assertNotIn("PRIVATE", value)
+            return value
+        self.assertIn("等待工具", brief())
+        self.assertIn("不要重复", brief(handoff_state="reserved"))
+        self.assertIn("回执不符", brief(takeover="receipt_mismatch"))
+        self.assertIn("已接手", brief(handoff_state="created", takeover="claimed"))
+        self.assertIn("已关闭", brief(auto_handoff="off"))
+        self.assertIn("额度", brief(hard_stop=True))
+        self.assertIn("原交接", brief(auto_blockers=["offered", "handoff_pending"],
+                                      last_failure={"recovery": "recovered"}))
+        self.assertIn("已暂停", brief(auto_blockers=["pause_turn"]))
+        self.assertIn("尚未达到", brief(auto_blockers=["below_threshold"]))
+        self.assertIn("主机", brief(host_ready=False))
+        self.assertIn("无需点击", brief(auto_blockers=["below_threshold"]))
+
+    def test_brief_cli_empty_record_recent_and_invalid_combinations(self):
+        env = dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home), CODEX_HOME=str(self.home),
+                   CODEX_THREAD_ID=self.tid, AGENT_SKILL_STATE_DIR=str(self.home / "state"))
+        def run(*args, ok=True):
+            proc = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(SCRIPT), *args],
+                                  cwd=self.cwd, env=env, capture_output=True, timeout=12)
+            self.assertEqual(0 if ok else 2, proc.returncode, proc.stderr)
+            text = (proc.stdout if ok else proc.stderr).decode()
+            for private in ("PRIVATE", self.tid, str(self.home), "pirten-fix"):
+                self.assertNotIn(private, text)
+            return text
+        self.assertIn("暂无记录", run("--brief", "--history"))
+        self.assertIn("自动交接", run("--brief"))
+        self.assertFalse((self.home / "state").exists())
+        self.write(dict(status=503, err="PRIVATE"))
+        self.assertIn("已记录", run("--brief", "--record"))
+        self.assertIn("未重复", run("--brief", "--record"))
+        self.write(dict(status=503, err="PRIVATE"), {})
+        self.assertTrue(json.loads(run("--record"))["saved"])
+        latest = json.loads(run("--history", "--limit", "1"))["history"]
+        self.assertEqual([2], [v["sample"]["rows"] for v in latest])
+        self.assertIn("最近 1 条", run("--brief", "--history", "--limit", "1"))
+        self.assertEqual(2, len(json.loads(run("--history"))["history"]))
+        for flags in (("--limit", "1"), ("--history", "--limit", "0"), ("--history", "--limit", "101")):
+            self.assertIn("--history", run(*flags, ok=False))
 
     def test_history_invalid_file_preserved(self):
         path = self.home / "bad.json"

@@ -420,6 +420,13 @@ def handle(ev, home, data, usage):
                 s.pop("approval_turn", None)
             if name == "UserPromptSubmit":
                 line = (ev.get("prompt") or "").strip()
+                pending_offer = (s.get("auto_offered") == turn and
+                                 s.get("handoff_state") in ("offered", "offered_stop"))
+                if pending_offer:
+                    # Invalidate already saved summaries, without persisting the new input.
+                    s["offer_revision"] = s.get("offer_revision", 0) + 1
+                    s.setdefault("offer_model", s.get("user_model") or s.get("delegated_model")
+                                 or s.get("recovered_model"))
                 previous = s.get("follow")
                 first_submit = s.get("user_turn") != turn
                 s.pop("intake", None)
@@ -466,6 +473,9 @@ def handle(ev, home, data, usage):
                     instructions = ordinary(s, line, turn, tid)
                     if instructions:
                         result = context(name, instructions)
+                if pending_offer and line not in (DISARM, MANUAL, ARM) and s.get("pause_turn") != turn:
+                    result = context(name, "自动交接提示后收到新输入，原摘要不能再派发。先核对最新要求、模型与停止条件。"
+                                     "编排任务先复核来源和移交状态。只有同轮同模型且可继续时才重新保存并核验摘要。")
                 if line in (DISARM, MANUAL, ARM):
                     s.pop("auto", None)
                     s.pop("approval_turn", None)

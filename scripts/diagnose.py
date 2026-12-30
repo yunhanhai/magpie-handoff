@@ -88,6 +88,14 @@ RECOVERIES = ("awaiting_success", "awaiting_tool", "blocked", "recovered")
 COUNTS = ("rows", "errors", "identified", "hook_failures", "trailing_errors")
 MAX_HISTORY = 100
 MAX_BYTES = 128 * 1024
+COMPARISONS = {
+    "route_ahead": "路由计数领先", "hook_ahead": "Hook 计数领先",
+    "insufficient": "证据不足", "discontinuous": "计数回退，暂不比较",
+    "caught_up": "计数已追平", "aligned": "计数一致", "unchanged": "计数未变",
+    "widening": "路由领先扩大", "narrowing": "路由领先缩小", "still_ahead": "路由仍领先相同数量",
+    "hook_widening": "Hook 领先扩大", "hook_narrowing": "Hook 领先缩小",
+    "hook_still_ahead": "Hook 仍领先相同数量",
+}
 
 
 def number(value):
@@ -130,10 +138,11 @@ def compare_counts(current, previous):
         prior = previous["rows"] - previous["identified"]
         if not gap and prior:
             return "caught_up"
-        if gap > 0 and prior > 0:
+        if gap * prior > 0:
+            prefix = "hook_" if gap < 0 else ""
             if gap != prior:
-                return "widening" if gap > prior else "narrowing"
-            return "unchanged" if current["rows"] == previous["rows"] else "still_ahead"
+                return prefix + ("widening" if abs(gap) > abs(prior) else "narrowing")
+            return "unchanged" if current["rows"] == previous["rows"] else prefix + "still_ahead"
     return "route_ahead" if gap > 0 else "hook_ahead" if gap < 0 else "aligned"
 
 
@@ -164,10 +173,21 @@ def check_file(path):
     return True
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("记录包含重复字段")
+    return fields
+
+
 def read_history(path):
     if not check_file(path):
         return []
-    data = json.loads(path.read_text(encoding="utf-8"))
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("记录过大")
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     if not isinstance(data, list) or len(data) > MAX_HISTORY:
         raise ValueError("记录格式无效")
     for item in data:
@@ -184,9 +204,13 @@ def read_history(path):
                 or s["recovery"] not in (*RECOVERIES, None)
                 or not isinstance(s["by_reason"], dict)
                 or any(k not in REASONS or not number(v) for k, v in s["by_reason"].items())
-                or item["comparison"] not in ("route_ahead", "hook_ahead", "insufficient", "discontinuous",
-                                               "caught_up", "widening", "narrowing", "still_ahead", "unchanged", "aligned")):
+                or not isinstance(item["comparison"], str) or item["comparison"] not in COMPARISONS):
             raise ValueError("记录内容无效")
+        rows, errors, trailing = s["rows"], s["errors"], s["trailing_errors"]
+        if ((errors is not None and (rows is None or errors > rows or sum(s["by_reason"].values()) != errors))
+                or (errors is None and s["by_reason"])
+                or (trailing is not None and (errors is None or trailing > errors))):
+            raise ValueError("记录的错误计数不一致")
     return data
 
 
@@ -223,20 +247,113 @@ def inspect_status(args, tid):
         command.extend(["--thread", args.thread])
     if args.host:
         command.extend(["--host", str(args.host)])
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE if args.record else None)
+    compact = args.record or args.brief
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE if compact else None)
     if result.returncode:
-        if args.record:
-            raise ValueError("无法取得会话状态")
+        if compact:
+            raise StatusUnavailable
         raise SystemExit(result.returncode)
     status = json.loads(result.stdout)
     status["route_health"] = route_health(Path.home() / ".config/magpie/usage.jsonl", tid, status)
     return status
 
 
+class StatusUnavailable(Exception):
+    pass
+
+
+def action_hint(status):
+    state, receipt = status.get("handoff_state"), status.get("takeover")
+    blocked = set(status.get("auto_blockers") or [])
+    if receipt == "receipt_mismatch":
+        return "回执不符。请核对目标对话，不要重复创建。"
+    if state == "created":
+        return "目标对话已接手。" if receipt == "claimed" else "目标已创建，等待接手。不要重复创建。"
+    if state == "reserved" or receipt == "pending_confirmation":
+        return "已登记派发，等待确认。请查看原目标，不要重复创建。"
+    if status.get("session_disabled") or state == "cancelled":
+        return "本会话已取消自动交接。"
+    if status.get("hard_stop") or "quota" in blocked:
+        return "已触及额度限制，请保存进度并核实额度。"
+    if blocked & {"pause_turn", "paused", "stopped"}:
+        return "任务已暂停，等待用户决定。"
+    if "completed" in blocked:
+        return "任务已完成，无需交接。"
+    if status.get("host_ready") is False:
+        return "主机尚未就绪，请检查桌面端 Hook 审阅状态。"
+    if "reload_required" in blocked:
+        return "运行与安装版本不一致，请保存进度并重载宿主。"
+    if status.get("auto_handoff") == "off" and not status.get("one_time_authorized"):
+        return "自动交接已关闭。可查看 relay.py config --help。"
+    if blocked & {"offer_model_changed", "turn_or_model_mismatch", "plan_or_missing_model"}:
+        return "请核对当前轮次、模型和计划模式，暂不派发。"
+    if "active_subagents" in blocked:
+        return "等待并行任务停写，再核对进度。"
+    if "failed_turn" in blocked:
+        phase = (status.get("last_failure") or {}).get("recovery")
+        if phase == "awaiting_tool":
+            return "请求已恢复，等待工具自然完成后复核。请勿重发。"
+        if phase == "awaiting_success":
+            return "等待同轮同模型的请求自然恢复，请勿发送探测请求。"
+        return "本轮故障仍未解除，请核对最近一次失败。"
+    if status.get("route_incomplete") or "route_incomplete" in blocked:
+        return "最新路由未正常结束，请核实进度，不要重发。"
+    if "max_sessions" in blocked:
+        return "会话名额已用完，请保留进度。"
+    if blocked & {"checkpoint_required", "chain_without_progress"}:
+        return "缺少本轮进展，请先核实新的验收证据。"
+    if blocked == {"below_threshold"}:
+        return "尚未达到交接阈值，继续当前任务即可，无需点击。"
+    if state in ("offered", "offered_stop") and not blocked.difference(
+            (state, "handoff_pending", "below_threshold")):
+        return "已有自动提示，沿用原交接核对最新输入与进度，无需点击。"
+    if blocked or not status.get("auto_eligible"):
+        return "交接条件待核实。去掉 --brief 查看完整状态和阻塞原因。"
+    return "已达到提示条件，等待自动流程核对剩余工作，无需点击。"
+
+
+def describe(sample, comparison):
+    def count(field):
+        return str(sample[field]) if sample[field] is not None else "未知"
+    line = (f"{COMPARISONS[comparison]}  |  路由 {count('rows')} · Hook {count('identified')}"
+            f"  |  累计错误 {count('errors')} · 末尾连续错误 {count('trailing_errors')}")
+    phase = {"awaiting_success": "等待请求恢复", "awaiting_tool": "等待工具确认",
+             "recovered": "请求已恢复", "blocked": "故障未解除"}.get(sample["recovery"])
+    return line + ("  |  " + phase if phase else "")
+
+
+def brief_status(status):
+    sample = observation(status)
+    scope = {"all": "全局", "project": "当前项目", "off": "关闭"}.get(status.get("auto_handoff"), "待核实")
+    if status.get("one_time_authorized"):
+        scope = "本次授权"
+    if status.get("session_disabled"):
+        scope = "本会话已取消"
+    lines = [f"自动交接（{scope}）  {action_hint(status)}", describe(sample, compare_counts(sample, None))]
+    if set(status.get("auto_blockers") or []) == {"below_threshold"}:
+        remaining = [f"{v} {unit}" for key, unit in (("requests_remaining", "次请求"), ("tokens_remaining", "输入词元"))
+                     if (v := number(status.get(key))) is not None]
+        if remaining:
+            lines.append("距离预警还差 " + " 或 ".join(remaining) + "，以先到者为准。")
+    return "\n".join(lines)
+
+
+def brief_history(items):
+    if not items:
+        return "暂无记录。在项目根目录使用 --record 保存一次脱敏观测。"
+    lines = [f"最近 {len(items)} 条观测（UTC，最新在前）"]
+    for item in reversed(items):
+        lines.append(f"{item['utc'][:19].replace('T', ' ')}  {describe(item['sample'], item['comparison'])}")
+    return "\n".join(lines)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--thread")
-    parser.add_argument("--host", type=Path, help="Desktop codex.exe for relay status --host")
+    parser = argparse.ArgumentParser(description="查看 Pirten 交接状态。默认输出 JSON，仅 --record 写入脱敏记录。",
+                                     epilog="日常查看用 --brief，最近五条用 --history --limit 5 --brief。")
+    parser.add_argument("--thread", metavar="ID", help="项目内的会话 ID，默认使用当前会话")
+    parser.add_argument("--host", type=Path, help="桌面版 codex.exe 路径，用于只读核实 Hook 状态")
+    parser.add_argument("--brief", action="store_true", help="用中文显示结果和操作建议，省略路径和标识")
+    parser.add_argument("--limit", type=int, metavar="N", help="配合 --history 仅查看最近 N 条（1 至 100）")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--record", action="store_true", help="显式记录当前会话的脱敏观测，最多 100 条")
     mode.add_argument("--history", action="store_true", help="仅列出该会话的脱敏记录")
@@ -246,17 +363,31 @@ def main():
         parser.error("需要当前项目中的会话 ID")
     if args.history and args.host:
         parser.error("--history 仅读取历史，不能同时查询宿主")
-    if args.record or args.history:
-        try:
+    if args.limit is not None and (not args.history or not 1 <= args.limit <= MAX_HISTORY):
+        parser.error("--limit 仅用于 --history，请指定 1 至 100 之间的整数")
+    try:
+        if args.record or args.history:
             path = journal_path(tid)
             if args.history:
-                status = dict(history=read_history(path))
+                status = dict(history=read_history(path)[-(args.limit or MAX_HISTORY):])
+                if args.brief:
+                    print(brief_history(status["history"]))
+                    return 0
             else:
                 status = record(path, lambda: observation(inspect_status(args, tid)))
-        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-            parser.error("不能安全读取或更新本地问题记录，请检查目录、占用和原文件")
-    else:
-        status = inspect_status(args, tid)
+                if args.brief:
+                    message = "已记录" if status["saved"] else "观测未变，未重复记录"
+                    print(f"{message}，共 {status['count']} 条。\n{describe(status['sample'], status['comparison'])}")
+                    return 0
+        else:
+            status = inspect_status(args, tid)
+            if args.brief:
+                print(brief_status(status))
+                return 0
+    except StatusUnavailable:
+        parser.error("无法读取会话状态，请核对项目根目录和会话 ID。仅回看记录可用 --history。")
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        parser.error("无法读取或保存诊断。请检查项目目录、文件占用和历史记录格式。")
     print(json.dumps(status, ensure_ascii=False))
     return 0
 

@@ -905,24 +905,25 @@ def mission_progress(home, folder, ref):
     return controller.progress(home, Path.cwd(), folder.name, ref)
 
 
-def offered_marker(home, folder, repo):
+def offered_context(home, folder, repo):
     """Read the exact offered mission. Never guess one from a note or another thread."""
     counter = counter_path(folder, home / "plugins/data/pirten-handoff-handoff-local", Path.cwd())
     if not counter.is_file():
-        return None
+        return None, 0
     with closing(sqlite3.connect(counter.as_uri()+"?mode=ro", uri=True, timeout=1)) as db:
         row = db.execute("SELECT data FROM state WHERE id=1").fetchone()
     state = json.loads(row[0]) if row else {}
     ref = state.get("follow")
+    revision = state.get("offer_revision", 0)
     if not ref or state.get("handoff_state") not in ("offered", "offered_stop"):
-        return None
+        return None, revision
     if (ref["turn"] != state.get("auto_offered") or state.get("follow_conflict") == ref["turn"]
             or ref["repo"] != repo):
         raise ValueError("请核对当前自动交接轮次和 --repo")
     info = mission_progress(home, folder, ref)
     if info["reason"] != "handoff_pending":
         raise ValueError("当前编排尚未登记移交，先核对任务并执行 mission.py handoff")
-    return info["marker"]
+    return info["marker"], revision
 
 
 def verify_mission_dispatch(home, folder, state, checked):
@@ -970,6 +971,10 @@ def dispatch(home, folder, note, sha256, target=None):
                     or state.get("failed_turn") == state["auto_offered"]
                     or auto_scope(home, Path.cwd()) == "off"):
                 raise ValueError("自动交接未触发、已撤销、已登记或当前不可用")
+            if state.get("offer_revision", 0) != checked.get("offer_revision", 0):
+                raise ValueError("保存后有新输入，先核对最新要求，再重新保存交接摘要")
+            if "offer_model" in state and (not state["offer_model"] or state.get("user_model") != state["offer_model"]):
+                raise ValueError("模型已变化或处于计划模式，原交接不能派发")
             if state.get("recovered_turn"):
                 live = live_composer(home, folder.name, Path(state["recovery_transcript"]), Path.cwd())
                 if live[:2] != (state["recovered_turn"], state["recovered_model"]):
@@ -1107,7 +1112,7 @@ def attach_marker(body, marker):
                      for line in body.split("\n"))
 
 
-def save(note, cwd, source, turn, body, repo=".", require_context=False, marker=None):
+def save(note, cwd, source, turn, body, repo=".", require_context=False, marker=None, offer_revision=0):
     root = Path(cwd).resolve(strict=True)
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
     ensure_external_state(home, root)
@@ -1123,6 +1128,8 @@ def save(note, cwd, source, turn, body, repo=".", require_context=False, marker=
         validate(body, require_context=require_context)
     meta = dict(project=str(root), repo=str(directory.relative_to(root)), source=source, turn=turn,
                 git=snapshot(directory))
+    if offer_revision:
+        meta["offer_revision"] = offer_revision
     payload = json.dumps(meta, ensure_ascii=False) + "\n\n" + body + "\n"
     raw = (HEADER + "\n" + digest(payload.encode()) + "\n" + payload).encode()
     note.parent.mkdir(parents=True, exist_ok=True)
@@ -1166,13 +1173,17 @@ def check(note, cwd, expected=None, claim=False, *, delivered_to=None):
     if (not (project_state or legacy_allowed) or note.parent.is_symlink()
             or bucket.is_symlink() or bucket.parent.is_symlink()):
         raise ValueError("交接文件必须位于当前项目的私有状态目录")
-    state = snapshot(scope(root, meta["repo"]))
-    if meta["git"] != state:
-        raise ValueError("Git 分支、提交或工作区状态已变化，核对差异后重新生成交接")
+    directory = scope(root, meta["repo"])
     current = os.environ.get("CODEX_THREAD_ID", "")
     receipt = note.with_suffix(".claimed")
     if receipt.exists() and receipt.is_symlink():
         raise ValueError("接手记录不能是符号链接")
+    # Only the acknowledgement of an already claimed, reserved delivery may
+    # race with the target's own edits. All checks and claims still compare Git.
+    acknowledged = (delivered_to and not claim and receipt.is_file()
+                    and receipt.read_text(encoding="ascii").strip() == delivered_to)
+    if not acknowledged and meta["git"] != snapshot(directory):
+        raise ValueError("Git 分支、提交或工作区状态已变化，核对差异后重新生成交接")
     if claim:
         if not ID.fullmatch(current) or current == meta["source"]:
             raise ValueError("接手需要新的 Codex 会话 ID")
@@ -1259,9 +1270,9 @@ def main():
             turn = str(uuid.uuid4())
             note = folder / (turn + ".md")
             raw = args.summary.read_bytes() if args.summary else sys.stdin.buffer.read(50_000)
-            marker = offered_marker(home, folder, args.repo) if args.require_context else None
+            marker, revision = offered_context(home, folder, args.repo) if args.require_context else (None, 0)
             result = save(note, cwd, source, turn, raw.decode("utf-8-sig"), args.repo,
-                          args.require_context, marker)
+                          args.require_context, marker, revision)
         elif args.action in ("status", "doctor", "arm"):
             legacy = home / "plugins/data/pirten-handoff-handoff-local"
             approval = (args.turn, args.model) if args.action == "arm" else None

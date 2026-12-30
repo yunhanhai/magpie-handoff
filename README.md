@@ -1,4 +1,17 @@
-# Pirten 会话交接 · Codex Desktop 候选版 0.11.2
+# Pirten 会话交接 · Codex Desktop 候选版 0.11.3
+
+在 App 项目根目录打开 PowerShell，把 `$repo` 指向候选仓库。以下命令无需安装候选插件。
+
+```powershell
+$diagnose = Join-Path $repo 'scripts\diagnose.py'
+python -X utf8 -I -B $diagnose --brief
+python -X utf8 -I -B $diagnose --record --brief
+python -X utf8 -I -B $diagnose --history --limit 5 --brief
+```
+
+第一条查看自动交接是否开启、当前阻塞原因和下一步。第二条按需保存一次脱敏观测。第三条仅回看最近五条。排查同一项目的其他会话时加 `--thread <会话ID>`。简报不显示对话内容、目录和会话标识。只有使用 `--record` 才会写入历史。去掉 `--brief` 可保留脚本使用的 JSON 输出。
+
+0.11.3 将接手与派发分开判断。中间会话已经接手，并不代表下个会话已经接手。交接提示后收到同轮补充时，须先核实新输入再重新保存摘要。模型变化或转入计划模式后，原提示不能继续派发。目标先接手并开始工作时，来源仍能登记与回执完全一致的目标，不能重复派发。
 
 0.11.2 修复了自动交接提示发出后连续短暂失败导致派发一直等待的问题。新会话先接手时，来源会话仍可登记同一目标。维护脚本支持按需保存和回看脱敏诊断。候选分支与现用 0.11.1 分开，Hook 修复需升级并通过宿主审阅后生效。
 
@@ -152,6 +165,8 @@ $status | Select-Object runtime_version, logged_hook_failures, last_failure, rou
 
 ### 按会话记录和回看
 
+`--history --limit N` 支持 1 至 100 条。JSON 按记录顺序返回，中文简报把最新记录放在最前。回看不依赖实时日志或计数库。历史中的故障状态对应采样时刻，当前任务是否已完成要看实时简报。发现重复字段、计数矛盾或文件损坏时保留原件，停止写入。
+
 在 App 项目根运行上面的诊断脚本。默认只查看当前状态。需要比较两个时点时，在正常工作中分别使用 `--record`。可加 `--thread <已有会话ID>` 指定本项目的会话。
 
 ```powershell
@@ -166,13 +181,16 @@ python -X utf8 -I -B $diagnose --history
 | `aligned`、`route_ahead`、`hook_ahead` | 两数相等、路由较多、带 ID 的 Hook 请求较多。单次差值不足以认定漏记 |
 | `unchanged`、`still_ahead` | 前者没有新的请求进展，后者是在计数增长后路由仍领先相同数量 |
 | `widening`、`narrowing`、`caught_up` | 路由领先差值扩大、缩小，或原有差值已经归零 |
+| `hook_widening`、`hook_narrowing`、`hook_still_ahead` | Hook 计数领先的差值扩大、缩小，或有进展但仍领先相同数量 |
 | `insufficient`、`discontinuous` | 证据缺失或读取时发生变化，或计数发生倒退。不要跨缺口推断趋势 |
 
 例如路由数和带 ID 的请求数从 67/66 变为 68/68，结果是 `caught_up`。另看 `errors` 和 `trailing_errors`，分别表示可见范围的累计错误和末尾连续错误。后者归零时，仍应查看 `hook_failures`、`handoff_state` 和 `recovery`。没有证据的字段保留为空。记录本身不会触发恢复或建聊。
 
 ### 临时失败与升级恢复
 
-0.11.2 允许在 `offered` 和 `offered_stop` 阶段确认恢复。已有的自动提示继续有效，持久授权、当前轮次、模型和主会话工具事件仍须匹配。自动创建的接手首轮还要复查来源回执。恢复后沿用原移交登记和摘要，按自动流程调用一次 App 建聊。已预留、已发送或创建结果不明时不重发。新会话若先接手，`dispatch --created` 只接受与回执一致的目标，并照常复查摘要、Git 状态和预留记录。
+0.11.2 起允许在 `offered` 和 `offered_stop` 阶段确认恢复。持久授权、当前轮次、模型和主会话工具事件仍须匹配。自动创建的接手首轮还要复查来源回执。恢复后如无新输入，沿用原移交登记和摘要，按自动流程调用一次 App 建聊。已预留、已发送或创建结果不明时不重发。
+
+0.11.3 在派发前和接手前都校验 Git 状态。接手后只有 `dispatch --created` 登记已认领的同一目标时允许工作区继续变化，仍会复核文件摘要、预留记录与接手回执。`incoming_takeover=verified` 表示本轮已核实上游来源。`takeover=pending_confirmation` 表示下游已写回执但来源尚未确认目标。回执损坏或与目标冲突时显示 `receipt_mismatch`，应核对现有对话，切勿重发。
 
 对短暂超时、连接断开、EOF 和明确 502/503/504 等故障，每轮前三次由去重后同轮、同模型的成功主请求恢复。自 0.8.3 起，超出三次仍保留 retry_budget 计数。持久自动交接启用时，真实成功后进入 awaiting_tool，再收到匹配的主会话 PostToolUse 事件才记为 success_then_tool，重新核对交接条件。没有主动重试或额外模型请求。旧版已锁定的失败、用户取消、明确额度、证书、鉴权、未知错误均不自动解除。无事件时无法代宿主继续。超过预警优先交接，默认第 68 次后还预留 10 次到第 78 次，按本机 220k 压缩线，180k 提醒保留约 40k 输入空间。供应商实际额度需另核。第二次跨会话后继续自动派发还需关联任务及本轮新证据。
 

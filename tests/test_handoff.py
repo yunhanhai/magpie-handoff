@@ -250,6 +250,29 @@ class Hooks(unittest.TestCase):
         self.assertEqual("reserved", self.relay(*args)["handoff_state"])
         self.relay(*args, ok=False)
 
+    def test_second_handoff_keeps_incoming_and_outgoing_receipts_separate(self):
+        self.claimed_delegation()
+        self.count(h.TOKENS)
+        self.assertIn("dispatch", str(self.send("PostToolUse")))
+        source, target = self.session, str(uuid4())
+        note = self.data / source / (str(uuid4()) + ".md")
+        body = "\n".join("- " + key + "　已核对" for key in h.FIELDS + h.CONTEXT_FIELDS)
+        saved = h.save(note, self.cwd, source, note.stem, body)
+        args = ("--file", str(note), "--sha256", saved["sha256"])
+        self.relay("dispatch", *args)
+        state = self.relay("status")
+        self.assertIsNone(state["target_thread"])
+        self.assertEqual("unconfirmed", state["takeover"])
+        self.assertEqual("verified", state["incoming_takeover"])
+        self.session = target
+        self.relay("check", *args, "--claim")
+        self.session = source
+        self.assertEqual("pending_confirmation", self.relay("status")["takeover"])
+        self.relay("dispatch", *args, "--created", target)
+        self.assertEqual("claimed", self.relay("status")["takeover"])
+        note.with_suffix(".claimed").write_bytes(b"\\xff" + b"!" * 256)
+        self.assertEqual("receipt_mismatch", self.relay("status")["takeover"])
+
     def test_pre_rename_delegation_keeps_the_original_receipt_checks(self):
         note = self.claimed_delegation()
         original = self.transcript.read_text(encoding="utf8")
@@ -920,6 +943,7 @@ class Hooks(unittest.TestCase):
         self.assertNotIn("create_thread", str(self.send(prompt="继续")))
 
     def test_dispatch_accepts_only_matching_early_claim_on_created(self):
+        subprocess.run(["git", "init", "-q", str(self.cwd)], check=True)
         self.relay("config", "--auto-handoff", "project")
         self.send(prompt="继续核对交接")
         self.count(h.TOKENS)
@@ -930,8 +954,13 @@ class Hooks(unittest.TestCase):
         saved = h.save(note, self.cwd, source, note.stem, body)
         args = ("--file", str(note), "--sha256", saved["sha256"])
         self.assertEqual("reserved", self.relay("dispatch", *args)["handoff_state"])
+        changed = self.cwd / "work.txt"
+        changed.write_text("changed before claim", encoding="utf-8")
+        self.relay("dispatch", *args, "--created", target, ok=False)
+        changed.unlink()
         self.session = target
         self.relay("check", *args, "--claim")
+        changed.write_text("target already working", encoding="utf-8")
         self.session = source
         self.relay("check", *args, ok=False)
         self.relay("dispatch", *args, "--created", str(uuid4()), ok=False)
@@ -940,6 +969,39 @@ class Hooks(unittest.TestCase):
         self.assertEqual(("created", target), (result["handoff_state"], result["target_thread"]))
         self.relay("dispatch", *args, ok=False)
         self.relay("dispatch", *args, "--created", target, ok=False)
+
+    def test_dispatch_rechecks_input_after_offer_without_duplicate_prompt(self):
+        self.relay("config", "--auto-handoff", "project")
+        self.send(prompt="继续处理")
+        self.count(h.TOKENS)
+        self.assertIn("dispatch", str(self.send("PostToolUse")))
+        summary = self.home / "progress.md"
+        body = "\n".join("- " + key + "　已核对" for key in h.FIELDS + h.CONTEXT_FIELDS)
+        def prepare(text):
+            summary.write_text(text, encoding="utf-8")
+            saved = self.relay("save", "--require-context", "--summary", str(summary))
+            return ("dispatch", "--file", saved["file"], "--sha256", saved["sha256"])
+        old = prepare(body)
+        result = self.send(prompt="补充验收条件")
+        self.assertNotIn("create_thread", str(result))
+        self.relay(*old, ok=False)
+        self.assertEqual("offered", self.read_state()["handoff_state"])
+        fresh = prepare(body.replace("已核对", "已核对补充要求"))
+        self.assertEqual("reserved", self.relay(*fresh)["handoff_state"])
+
+    def test_dispatch_refuses_changed_model_and_plan_after_offer(self):
+        self.relay("config", "--auto-handoff", "project")
+        self.send(prompt="核对执行进度")
+        self.count(h.TOKENS)
+        self.assertIn("dispatch", str(self.send("PostToolUse")))
+        summary = self.home / "progress.md"
+        summary.write_text("\n".join("- " + k + "　已核对" for k in h.FIELDS + h.CONTEXT_FIELDS),
+                           encoding="utf-8")
+        for change in (dict(model="pirten/other"), dict(permission_mode="plan")):
+            self.send(prompt="调整范围", **change)
+            saved = self.relay("save", "--require-context", "--summary", str(summary))
+            self.relay("dispatch", "--file", saved["file"], "--sha256", saved["sha256"], ok=False)
+        self.assertNotIn("reserved_note", self.read_state())
 
     def test_dispatch_rechecks_note_before_recording_created_thread(self):
         self.relay("config", "--auto-handoff", "project", "--continue-mode", "user")
