@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from relay import CANCELLED, FAILED, error_text, limit_error, outcome
+from relay import CANCELLED, FAILED, error_text, limit_error, outcome, verified_delegation
 
 VERSION = json.loads((Path(__file__).resolve().parents[1] / ".codex-plugin/plugin.json").read_bytes())["version"]
 MAX_TRANSIENT = 3
@@ -114,7 +114,7 @@ def observe(state, event):
     state.pop("failed_turn", None)
 
 
-def confirm_progress(state, event):
+def confirm_progress(state, event, home, tid):
     """Only a later root tool event may corroborate the post-budget recovery."""
     fail = state.get("last_failure", {})
     turn = event["turn_id"]
@@ -123,8 +123,24 @@ def confirm_progress(state, event):
             or fail.get("model") != event["model"] or event["hook_event_name"] != "PostToolUse"
             or event.get("agent_id") or event.get("permission_mode") == "plan"
             or state.get("hard_stop") or state.get("disable_auto") or state.get("active_subagents")
-            or any(state.get(k) == turn for k in ("pause_turn", "mute", "asked", "follow_conflict"))):
+            or any(state.get(k) == turn for k in ("pause_turn", "mute", "follow_conflict"))):
         return
+    if state.get("auto_offered") or state.get("asked") == turn:
+        # A failure can arrive between the offer and dispatch. Recover only the
+        # existing offer, never a manual alert or an uncertain delivery.
+        if (state.get("auto_offered") != turn or state.get("asked") != turn
+                or state.get("handoff_state") not in ("offered", "offered_stop")
+                or state.get("reserved_note") or state.get("target_thread")
+                or state.get("stop_reason") == "reload_required"):
+            return
+        owner = next((key for key in ("user", "delegated", "recovered") if state.get(key + "_turn")), None)
+        if not owner or state[owner + "_turn"] != turn or state.get(owner + "_model") != event["model"]:
+            return
+        if owner == "delegated":
+            receipt = verified_delegation(home, event["cwd"], tid, event["transcript_path"])
+            if not receipt or any(receipt[k] != state.get(k) for k in
+                                  ("delegated_from", "delegated_turn", "delegated_model")):
+                return
     fail.update(recovery="recovered", recovered_at=state["n"], evidence="success_then_tool")
     state.pop("failed_turn")
 

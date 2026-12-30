@@ -508,9 +508,9 @@ def handle(ev, home, data, usage):
             matched = incoming or (s.get("user_model") == model and s.get("user_turn") == turn)
             if incoming:
                 s.update(incoming)
-            if (matched and policy != "off" and not recovery and not interrupted and name == "PostToolUse"
-                    and not s.get("auto_offered") and not stale):
-                confirm_progress(s, ev)
+            if ((matched or s.get("auto_offered") == turn) and policy != "off" and not recovery
+                    and not interrupted and name == "PostToolUse" and not stale):
+                confirm_progress(s, ev, home, tid)
             eligible = (policy != "off" and not interrupted and not s.get("disable_auto") and not s.get("auto_offered")
                         and s.get("pause_turn") != turn
                         and (s.get("handoff_depth", 0) < 2 or (info and s.get("earned_seq")))

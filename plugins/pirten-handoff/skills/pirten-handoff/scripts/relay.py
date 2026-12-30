@@ -944,7 +944,8 @@ def dispatch(home, folder, note, sha256, target=None):
         raise ValueError("交接文件必须属于当前会话")
     if target and (not ID.fullmatch(target) or target == folder.name):
         raise ValueError("目标会话编号无效")
-    checked = check(note, Path.cwd(), sha256)
+    # The new thread can claim its note before the source records the App result.
+    checked = check(note, Path.cwd(), sha256, delivered_to=target)
     validate(checked["summary"], require_context=True)
     db = sqlite3.connect((folder / "counts.db").as_uri() + "?mode=rw", uri=True, timeout=2)
     try:
@@ -1132,7 +1133,7 @@ def save(note, cwd, source, turn, body, repo=".", require_context=False, marker=
                 link=new_chat(root, note, expected))
 
 
-def check(note, cwd, expected=None, claim=False):
+def check(note, cwd, expected=None, claim=False, *, delivered_to=None):
     note = Path(note)
     if note.is_symlink():
         raise ValueError("交接文件不能是符号链接")
@@ -1181,7 +1182,7 @@ def check(note, cwd, expected=None, claim=False):
         except FileExistsError:
             pass
     owner = receipt.read_text(encoding="ascii").strip() if receipt.exists() else None
-    if owner is not None and (not ID.fullmatch(owner) or owner != current):
+    if owner is not None and (not ID.fullmatch(owner) or owner != (delivered_to or current)):
         raise ValueError("已由其他会话接手或接手记录异常，先核对原任务")
     return dict(ok=True, claimed_by=owner, sha256=digest(raw), **meta, summary=body.strip())
 

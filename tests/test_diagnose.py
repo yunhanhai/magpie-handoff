@@ -1,4 +1,5 @@
-"""Independent route and Hook evidence for the read-only project command."""
+"""Independent route and Hook evidence and opt-in local history."""
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -6,7 +7,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/diagnose.py"
@@ -34,6 +37,157 @@ class RouteDiagnostics(unittest.TestCase):
     def health(self, rows, errors):
         return diagnose.route_health(self.log, self.tid, dict(route_requests=rows, errors=errors,
                                                               identified_hook_requests=rows-errors))
+
+    def test_gap_requires_new_progress_and_comparable_evidence(self):
+        def sample(routes, seen, errors=0, scope="matching_counts", failures=0):
+            return diagnose.observation(dict(identified_hook_requests=seen, logged_hook_failures=failures,
+                route_health=dict(scope=scope, rows=routes, errors=errors, by_reason={"transient": errors})))
+        one = sample(67, 66)
+        self.assertEqual("route_ahead", diagnose.compare_counts(one, None))
+        self.assertEqual("unchanged", diagnose.compare_counts(one, one))
+        self.assertEqual("caught_up", diagnose.compare_counts(sample(68, 68), one))
+        self.assertEqual("still_ahead", diagnose.compare_counts(sample(68, 67), one))
+        self.assertEqual("widening", diagnose.compare_counts(sample(70, 67), one))
+        self.assertEqual("narrowing", diagnose.compare_counts(sample(71, 70), sample(70, 67)))
+        self.assertEqual("hook_ahead", diagnose.compare_counts(sample(68, 69), one))
+        self.assertEqual("discontinuous", diagnose.compare_counts(sample(65, 65), one))
+        self.assertEqual("discontinuous", diagnose.compare_counts(sample(70, 70), sample(68, 67, 1)))
+        for s in [sample(68, None), sample(68, True), sample(68, 68, scope="partial_or_changed"),
+                  sample(0, 0, scope="no_rows"), diagnose.observation({})]:
+            self.assertEqual("insufficient", diagnose.compare_counts(s, one))
+        after = sample(68, 68, errors=1, failures=2)
+        self.assertEqual("caught_up", diagnose.compare_counts(after, one))
+        self.assertEqual((1, 2), (after["errors"], after["hook_failures"]))
+
+    def test_observation_has_strict_output_fields(self):
+        record = diagnose.observation(dict(directory="PRIVATE", last_failure="PRIVATE",
+            route_health=dict(scope="matching_counts", rows=1, errors=1,
+                              by_reason={"PRIVATE": 1, "transient": 1}, last_failure={"err": "PRIVATE"})))
+        self.assertNotIn("PRIVATE", json.dumps(record))
+        self.assertEqual({"transient": 1}, record["by_reason"])
+
+    def test_history_cli_opt_in_and_no_disclosure(self):
+        self.write(dict(status=502, err="unexpected EOF PRIVATE"), {})
+        env = dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home),
+                   CODEX_HOME=str(self.home), CODEX_THREAD_ID=self.tid,
+                   AGENT_SKILL_STATE_DIR=str(self.home / "state"))
+
+        def cli(*args):
+            proc = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(SCRIPT), *args],
+                                  cwd=self.cwd, env=env, capture_output=True, timeout=12)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            for text in ("PRIVATE", self.tid, str(self.home), "pirten-fix"):
+                self.assertNotIn(text, proc.stdout.decode())
+            return json.loads(proc.stdout)
+
+        self.assertEqual([], cli("--history")["history"])
+        self.assertFalse((self.home / "state").exists())
+        self.assertTrue(cli("--record")["saved"])
+        self.assertFalse(cli("--record")["saved"])
+        self.log.unlink()
+        # No Hook database in the fixture. Replay needs only the local journal.
+        history = cli("--history", "--thread", self.tid)["history"]
+        self.assertEqual([], cli("--history", "--thread", str(uuid4()))["history"])
+        self.assertEqual(1, len(history))
+        self.assertEqual({"transient_eof": 1}, history[0]["sample"]["by_reason"])
+        self.assertEqual("insufficient", history[0]["comparison"])
+
+    def test_history_invalid_file_preserved(self):
+        path = self.home / "bad.json"
+        original = '[{"secret":"PRIVATE"}]'
+        path.write_text(original, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            diagnose.record(path, lambda: diagnose.observation({}))
+        self.assertEqual(original, path.read_text(encoding="utf-8"))
+
+    def test_concurrent_record_serializes_sampling_and_deduplicates(self):
+        path = self.home / "journal.json"
+        entered, release, second = threading.Event(), threading.Event(), threading.Event()
+
+        def sample(rows):
+            if rows == 10:
+                entered.set()
+                self.assertTrue(release.wait(4))
+            else:
+                second.set()
+            return diagnose.observation(dict(identified_hook_requests=rows, route_health=dict(
+                scope="matching_counts", rows=rows, errors=0)))
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            first = pool.submit(diagnose.record, path, lambda: sample(10))
+            try:
+                self.assertTrue(entered.wait(2))
+                later = [pool.submit(diagnose.record, path, lambda: sample(11)) for _ in range(2)]
+                self.assertFalse(second.wait(0.15))
+            finally:
+                release.set()
+            self.assertTrue(first.result()["saved"])
+            self.assertEqual(1, sum(task.result()["saved"] for task in later))
+        self.assertEqual([10, 11], [item["sample"]["rows"] for item in diagnose.read_history(path)])
+
+    def test_history_distinguishes_retry_recovery_and_error_totals(self):
+        path = self.home / "journal.json"
+        status = dict(handoff_state="offered", identified_hook_requests=83,
+                      route_health=dict(scope="matching_counts", rows=83, errors=4,
+                                        by_reason={"transient_eof": 4}, trailing_errors=0))
+        for phase in ("awaiting_tool", "recovered"):
+            status["last_failure"] = dict(recovery=phase, model="PRIVATE")
+            self.assertTrue(diagnose.record(path, lambda: diagnose.observation(status))["saved"])
+        history = diagnose.read_history(path)
+        self.assertEqual(["awaiting_tool", "recovered"], [r["sample"]["recovery"] for r in history])
+        self.assertEqual((4, 0, "offered"), tuple(history[-1]["sample"][key] for key in
+                                                ("errors", "trailing_errors", "handoff_state")))
+        self.assertNotIn("PRIVATE", path.read_text(encoding="utf-8"))
+
+    def test_history_keeps_last_hundred_and_preserves_data_on_write_failure(self):
+        path = self.home / "journal.json"
+        def capture():
+            return diagnose.observation(dict(identified_hook_requests=n))
+        for n in range(101):
+            diagnose.record(path, capture)
+        self.assertEqual(list(range(1, 101)), [v["sample"]["identified"] for v in diagnose.read_history(path)])
+        original = path.read_bytes()
+        n = 101
+        with patch.object(os, "replace", side_effect=OSError("busy")), self.assertRaises(OSError):
+            diagnose.record(path, capture)
+        self.assertEqual(original, path.read_bytes())
+        self.assertEqual({path, self.cwd, self.log.parent.parent}, set(self.home.iterdir()))
+
+    def test_history_refuses_shared_oversized_or_untrusted_data(self):
+        path = self.home / "journal.json"
+        shared = self.home / "other"
+        shared.write_bytes(b"[]")
+        os.link(shared, path)
+        with self.assertRaises(ValueError):
+            diagnose.read_history(path)
+        with self.assertRaises(ValueError):
+            diagnose.record(path, lambda: diagnose.observation({}))
+        path.unlink()
+        sample = diagnose.observation({})
+        item = dict(utc="2026-01-01T00:00:00+00:00", sample=sample, comparison="insufficient")
+        for payload in (b" " * 131073, json.dumps([dict(item, sample=dict(sample, recovery="PRIVATE"))]).encode(),
+                        json.dumps([dict(item, utc="2026-01-01T00:00:00")]).encode()):
+            path.write_bytes(payload)
+            with self.assertRaises(ValueError):
+                diagnose.record(path, lambda: sample)
+            self.assertEqual(payload, path.read_bytes())
+
+    def test_history_rejects_redirected_thread_directory(self):
+        project = self.home / "state"
+        with patch.object(Path, "cwd", return_value=self.cwd), patch.dict(
+                os.environ, AGENT_SKILL_STATE_DIR=str(project)):
+            folder = diagnose.relay.project_dir(self.home, self.cwd) / self.tid
+            folder.parent.mkdir(parents=True)
+            if os.name == "nt":
+                subprocess.run(["powershell", "-NoProfile", "-Command",
+                                "New-Item -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_PRIVATE"],
+                               env=dict(os.environ, TEST_ALIAS=str(folder), TEST_PRIVATE=str(self.cwd)),
+                               capture_output=True, check=True)
+            else:
+                folder.symlink_to(self.cwd, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                diagnose.journal_path(self.tid)
+            self.assertFalse(list(self.cwd.iterdir()))
 
     def test_endpoint_migration_keeps_history_and_detects_limit(self):
         self.write(dict(host="free.pirten.com", status=502), {},

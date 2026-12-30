@@ -276,6 +276,48 @@ class Bounded(unittest.TestCase):
         f.relay("check", *args, "--claim")
         self.assertEqual(2, self.mission("resume", "--task", "first", *args)["session_count"])
 
+    def test_retry_after_offer_keeps_original_handoff_and_dispatches_once(self):
+        f = self.f
+        f.relay("config", "--auto-handoff", "all")
+        self.start()
+        self.point("checked before handoff")
+        f.count(hooks.h.TOKENS, status="completed")
+        self.assertIn("create_thread", str(f.send("PostToolUse")))
+        request = str(uuid4())
+        for attempt in range(1, 5):
+            f.count(hooks.h.TOKENS, request, attempt, status="failed", error="502 EOF")
+        f.count(hooks.h.TOKENS, request, 5, status="completed")
+        self.assertEqual("awaiting_tool", f.read_state()["last_failure"]["recovery"])
+        marker = self.mission("handoff", "--task", "first")["marker"]
+        note = f.home / "summary.md"
+        note.write_text("\n".join("- " + key + "　按验收记录继续" for key in
+                                  hooks.h.FIELDS + hooks.h.CONTEXT_FIELDS), encoding="utf-8")
+        saved = f.relay("save", "--require-context", "--repo", self.project.name, "--summary", str(note))
+        args = ("--file", saved["file"], "--sha256", saved["sha256"])
+        self.assertIn(marker, f.relay("check", *args)["summary"])
+        f.relay("dispatch", *args, ok=False)
+        for changes in (dict(turn_id=str(uuid4())), dict(model="pirten/other"),
+                        dict(agent_id=str(uuid4())), dict(permission_mode="plan")):
+            f.send("PostToolUse", **changes)
+            self.assertEqual(f.turn, f.read_state()["failed_turn"])
+        self.assertEqual({}, f.send("PostToolUse"))
+        state = f.read_state()
+        self.assertNotIn("failed_turn", state)
+        self.assertEqual("success_then_tool", state["last_failure"]["evidence"])
+        self.assertEqual((f.turn, "offered"), (state["auto_offered"], state["handoff_state"]))
+        self.assertEqual("reserved", f.relay("dispatch", *args)["handoff_state"])
+        for _ in range(4):
+            f.count(hooks.h.TOKENS, status="failed", error="connection reset")
+        f.count(hooks.h.TOKENS, status="completed")
+        self.assertEqual({}, f.send("PostToolUse"))
+        self.assertEqual(f.turn, f.read_state()["failed_turn"])
+        f.relay("dispatch", *args, ok=False)
+        target = str(uuid4())
+        self.assertEqual(target, f.relay("dispatch", *args, "--created", target)["target_thread"])
+        f.session = target
+        f.relay("check", *args, "--claim")
+        self.assertEqual(2, self.mission("resume", "--task", "first", *args)["session_count"])
+
     def test_handoff_has_priority_and_dispatch_requires_live_marker(self):
         self.f.relay("config", "--auto-handoff", "all")
         self.start()

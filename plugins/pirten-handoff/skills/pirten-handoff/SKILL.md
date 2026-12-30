@@ -57,6 +57,8 @@ description: 在 Codex 中保存或核对 Magpie、Pirten 交接，按指定文�
 2. 按上方格式 `save --require-context`，用 `check --file <file> --sha256 <sha256>` 检查。再执行 `relay.py dispatch --file <file> --sha256 <sha256>`。只有本次命令成功返回 `reserved` 才能调用一次 App 的 `mcp__codex_app__create_thread`，使用同一项目的 local 环境和原模型，发送返回的 prompt 及原任务授权边界，禁止扩大权限。
 3. 拿到新 ID 后给原 dispatch 命令追加 `--created <新ID>`，向用户提供新对话链接，旧会话停止写入。创建结果未知或登记失败时先核对侧栏，禁止重复创建。若尚无新会话，给出手动恢复链接。新会话独立判断持久设置。
 
+已收到自动提示后遇到连续短暂故障时，先保留原交接和任务标记。持久授权下，同轮同模型的成功主请求以及随后匹配的主会话工具完成事件可以解除 `retry_budget`。核实 `last_failure.recovery` 为 `recovered`，且状态仍为 `offered` 或 `offered_stop` 时，沿用原提示继续自动流程。无需用户点击，禁止重发提示或凑工具调用。已有 `reserved` 或 `created` 时不得重新派发。若新会话已先接手，原会话用 App 实际返回的相同 ID 登记 `--created`，回执不符时停止。
+
 ### App 创建的接手首轮
 
 App 的 `create_thread` 可能通过交接事件启动首轮，没有真人提交。接手后用 `status` 分开核对路由、去重请求和宿主记录的失败。不要为缺失的 `user_turn` 登记一次性授权、重放提交或发送“继续”。新版本在预警时核对来源登记、接手回执、模型和本轮事件，仍需当前项目的持久设置和用户明确选择。

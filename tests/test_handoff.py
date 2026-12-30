@@ -919,6 +919,28 @@ class Hooks(unittest.TestCase):
         self.turn = str(uuid4())
         self.assertNotIn("create_thread", str(self.send(prompt="继续")))
 
+    def test_dispatch_accepts_only_matching_early_claim_on_created(self):
+        self.relay("config", "--auto-handoff", "project")
+        self.send(prompt="继续核对交接")
+        self.count(h.TOKENS)
+        self.assertIn("dispatch", str(self.send("PostToolUse")))
+        source, target = self.session, str(uuid4())
+        note = self.data / source / (str(uuid4()) + ".md")
+        body = "\n".join("- " + key + "　已核对" for key in h.FIELDS + h.CONTEXT_FIELDS)
+        saved = h.save(note, self.cwd, source, note.stem, body)
+        args = ("--file", str(note), "--sha256", saved["sha256"])
+        self.assertEqual("reserved", self.relay("dispatch", *args)["handoff_state"])
+        self.session = target
+        self.relay("check", *args, "--claim")
+        self.session = source
+        self.relay("check", *args, ok=False)
+        self.relay("dispatch", *args, "--created", str(uuid4()), ok=False)
+        self.assertEqual("reserved", self.read_state()["handoff_state"])
+        result = self.relay("dispatch", *args, "--created", target)
+        self.assertEqual(("created", target), (result["handoff_state"], result["target_thread"]))
+        self.relay("dispatch", *args, ok=False)
+        self.relay("dispatch", *args, "--created", target, ok=False)
+
     def test_dispatch_rechecks_note_before_recording_created_thread(self):
         self.relay("config", "--auto-handoff", "project", "--continue-mode", "user")
         self.send(prompt="完成原任务")

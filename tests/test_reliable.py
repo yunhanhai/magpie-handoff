@@ -219,6 +219,43 @@ class Reliable(unittest.TestCase):
         self.assertEqual("success_then_tool", state["last_failure"]["evidence"])
         self.assertEqual("offered", state["handoff_state"])
 
+    def test_stop_offer_recovery_does_not_repeat_or_override_a_revocation(self):
+        f = self.f
+        f.send(prompt="核实已有任务和进展")
+        f.count(180000, status="completed")
+        offer = f.send("Stop", last_assistant_message="已核实，仍有下一步")
+        self.assertIn("create_thread", offer["reason"])
+        for revoked in (False, True):
+            for _ in range(4):
+                f.count(180000, status="failed", error="503 timeout")
+            f.count(180000, status="completed")
+            if revoked:
+                f.send(prompt=fixture.h.DISARM)
+            self.assertEqual({}, f.send("PostToolUse"))
+            state = f.read_state()
+            if revoked:
+                self.assertEqual(f.turn, state["failed_turn"])
+                self.assertEqual("cancelled", state["handoff_state"])
+            else:
+                self.assertNotIn("failed_turn", state)
+                self.assertEqual("offered_stop", state["handoff_state"])
+
+    def test_delegated_offer_rechecks_receipt_after_transient_failures(self):
+        f = self.f
+        receipt = f.claimed_delegation().with_suffix(".claimed")
+        f.count(180000, status="completed")
+        self.assertIn("create_thread", str(f.send("PostToolUse")))
+        for _ in range(4):
+            f.count(180000, status="failed", error="connection reset")
+        f.count(180000, status="completed")
+        receipt.write_text(str(uuid4()), encoding="ascii")
+        self.assertEqual({}, f.send("PostToolUse"))
+        self.assertEqual(f.turn, f.read_state()["failed_turn"])
+        receipt.write_text(f.session, encoding="ascii")
+        self.assertEqual({}, f.send("PostToolUse"))
+        self.assertNotIn("failed_turn", f.read_state())
+        self.assertNotIn("user_turn", f.read_state())
+
     def test_excess_transients_never_clear_a_later_hard_failure_or_pause(self):
         for error in ("certificate validation failed", "cancelled by user", "unknown", "insufficient_quota", None):
             f = fixture.Hooks()
