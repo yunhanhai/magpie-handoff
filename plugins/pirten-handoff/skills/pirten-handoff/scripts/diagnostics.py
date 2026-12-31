@@ -118,6 +118,9 @@ def blockers(result, state, turn, task):
         reasons.append("route_incomplete")
     if state.get("disable_auto"):
         reasons.append("disabled")
+    for flag in ("offer_context_changed", "delivery_input_changed"):
+        if state.get(flag):
+            reasons.append(flag)
     if state.get("active_subagents"):
         reasons.append("active_subagents")
     for key in ("failed_turn", "pause_turn", "mute", "follow_conflict"):
@@ -134,6 +137,8 @@ def blockers(result, state, turn, task):
         reasons.append("chain_without_progress")
     if state.get("auto_offered"):
         reasons.append(result["handoff_state"])
+        if result["handoff_state"] in ("offered", "offered_stop") and state["auto_offered"] != turn:
+            reasons.append("offer_turn_changed")
     elif turn and state.get("asked") == turn:
         reasons.append("already_alerted")
     if not result["due"]:
@@ -141,7 +146,7 @@ def blockers(result, state, turn, task):
     return reasons
 
 
-def report(result, home, folder, host=None, advice=None):
+def report(result, home, folder, receipt_owner, host=None, advice=None):
     cwd = Path.cwd().resolve()
     cache = home / "plugins/cache/handoff-local/pirten-handoff"
     installed = sorted((v.name for v in cache.glob("*") if re.fullmatch(r"\d+\.\d+\.\d+", v.name)
@@ -215,21 +220,16 @@ def report(result, home, folder, host=None, advice=None):
     result["target_thread"] = state.get("target_thread") or (folder.name if inbound and not outgoing else None)
     result["takeover"] = "verified" if inbound and not outgoing else "unconfirmed"
     note = state.get("reserved_note", "")
-    if re.fullmatch(r"[0-9a-f-]{36}\.md", note):
-        receipt = (folder / note).with_suffix(".claimed")
+    if note:
         try:
-            if receipt.is_symlink() or receipt.resolve() != receipt or (receipt.exists() and not receipt.is_file()):
-                raise ValueError("无效接手记录")
-            if receipt.is_file():
-                with receipt.open("rb") as stream:
-                    owner = stream.read(65)
-                if len(owner) > 64 or not re.fullmatch(rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", owner.strip()):
-                    raise ValueError("无效接手编号")
+            if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.md", note):
+                raise ValueError("无效交接编号")
+            owner = receipt_owner(folder / note)
+            if owner:
                 if not result["target_thread"]:
                     result["takeover"] = "pending_confirmation"
                 else:
-                    result["takeover"] = ("claimed" if owner.strip().decode("ascii") ==
-                                          result["target_thread"] else "receipt_mismatch")
+                    result["takeover"] = "claimed" if owner == result["target_thread"] else "receipt_mismatch"
         except (OSError, ValueError, RuntimeError):
             result["takeover"] = "receipt_mismatch"
     ref = state.get("follow")
@@ -240,6 +240,9 @@ def report(result, home, folder, host=None, advice=None):
                                   result["token_threshold"], (info or {}).get("outstanding", 1))
     result["recovered_turn"] = state.get("recovered_turn")
     turn = state.get("user_turn") or state.get("delegated_turn") or state.get("root_turn") or state.get("recovered_turn")
+    failure = result["last_failure"]
+    result["failure_scope"] = (None if not failure else "unknown" if not turn or not failure.get("turn")
+                               else "current" if failure["turn"] == turn else "historical")
     reasons = blockers(result, state, turn, info)
     if result["takeover"] == "receipt_mismatch":
         reasons.append("receipt_mismatch")

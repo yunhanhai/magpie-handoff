@@ -1,4 +1,4 @@
-# Pirten 会话交接 · Codex Desktop 候选版 0.11.3
+# Pirten 会话交接 · Codex Desktop 候选版 0.11.4
 
 在 App 项目根目录打开 PowerShell，把 `$repo` 指向候选仓库。以下命令无需安装候选插件。
 
@@ -6,10 +6,27 @@
 $diagnose = Join-Path $repo 'scripts\diagnose.py'
 python -X utf8 -I -B $diagnose --brief
 python -X utf8 -I -B $diagnose --record --brief
+python -X utf8 -I -B $diagnose --compare --brief
 python -X utf8 -I -B $diagnose --history --limit 5 --brief
 ```
 
-第一条查看自动交接是否开启、当前阻塞原因和下一步。第二条按需保存一次脱敏观测。第三条仅回看最近五条。排查同一项目的其他会话时加 `--thread <会话ID>`。简报不显示对话内容、目录和会话标识。只有使用 `--record` 才会写入历史。去掉 `--brief` 可保留脚本使用的 JSON 输出。
+日常只需运行第一条，查看当前阻塞原因和下一步。需要跟踪变化时，再用第二条保存一次脱敏观测。在正常工作产生进展后用第三条查看增量。最后一条回看最近五条。排查同一项目的其他会话时加 `--thread <会话ID>`。简报省略对话内容、目录和会话标识。只有 `--record` 写入历史。去掉 `--brief` 可读 JSON。
+
+0.11.4 在派发前核对本轮主会话的模型和计划模式。预留后发生撤销或追加输入时，保留原发送登记，阻止新的接手。若目标已经创建，只核对原目标并登记真实结果，切勿重发。若目标已接手，取消无法收回既有回执，请先核实两边的实际进度。上一轮的模型故障单独标注，当前轮只按当前证据给出建议。
+
+### 自动建聊后没有用户来源
+
+仅在原会话刚收到普通任务、尚未建档就交接时使用。若已有移交标记，请按原任务执行 `resume`。在 App 根目录确认来源已停写，完成校验和接手，按原 `work-<来源轮次ID>` 建档后查看 `status --verbose`。若接手首轮的 `source_review.count` 为零，先用 `read_thread` 核对来源最后一轮原话。用当前首轮的桌面记录绝对路径作为 `$transcript`，用当前执行项编号作为 `$task`，`$common` 包含原 `--project` 和 `--id`。
+
+```powershell
+$mission = Join-Path $repo 'scripts\mission.py'
+python -X utf8 -I -B $mission reconcile @common --task $task --session $env:CODEX_THREAD_ID --include-handoff $transcript
+python -X utf8 -I -B $mission status @common --verbose
+```
+
+核对通过后，原始用户输入的各行会列入 `pending`。按正常流程用另一条 `reconcile --review-file` 逐行映射。此操作只登记原始来源，不补发提交、不登记授权、不替代验收。来源有新轮次、存在多条输入、指纹不符、目录或回执不符时保留原状态，回到来源对话人工核实。
+
+### 上一批改动
 
 0.11.3 将接手与派发分开判断。中间会话已经接手，并不代表下个会话已经接手。交接提示后收到同轮补充时，须先核实新输入再重新保存摘要。模型变化或转入计划模式后，原提示不能继续派发。目标先接手并开始工作时，来源仍能登记与回执完全一致的目标，不能重复派发。
 
@@ -161,16 +178,18 @@ $status | Select-Object runtime_version, logged_hook_failures, last_failure, rou
 - `route_health.by_reason` 按原因计数。同为 502，`transient_eof` 表示连接提前结束，`permanent_certificate` 表示证书错误。后者需要排查证书。499 只表明客户端关闭连接，单凭状态码无法认定用户主动取消。
 - `route_health.last_failure` 只显示最近一条可见失败的序号、时间（若可用）、状态码与分类。`later_success_at` 是随后首次出现相同会话、供应商、模型及会话类型的成功路由序号。它无法证明同一请求、同一轮重试成功，也不会清除取消、额度或其他阻塞状态。
 - `scope=matching_counts` 表示最近 16 MiB 中可见的本会话路由数和错误数与状态快照一致。此时若有去重表，`routes_minus_identified` 显示路由数减去带 ID 的请求数。计数差不能直接用作失败次数。
-- `partial_or_changed` 表示两次读取的计数不一致，可能有新请求或日志已轮转。`no_rows` 和 `unavailable` 分别表示没有匹配记录和日志不可读。缺少记录时无法判断历史故障。
+- `partial_or_changed` 表示两次读取的计数不一致，或可见记录中混有损坏行。`invalid_rows` 统计带本会话标识但无法解析的行，`window_limited` 表示只检查了日志末尾 16 MiB。`no_rows` 和 `unavailable` 分别表示没有可读匹配记录和日志不可读。缺少记录时无法判断历史故障。
+- 顶层 `failure_scope=historical` 表示最近的模型失败属于旧轮次。保留 `last_failure` 便于追溯，简报和新增观测不会把旧故障当成本轮待恢复事项。会话级额度限制仍有效。
 
 ### 按会话记录和回看
 
 `--history --limit N` 支持 1 至 100 条。JSON 按记录顺序返回，中文简报把最新记录放在最前。回看不依赖实时日志或计数库。历史中的故障状态对应采样时刻，当前任务是否已完成要看实时简报。发现重复字段、计数矛盾或文件损坏时保留原件，停止写入。
 
-在 App 项目根运行上面的诊断脚本。默认只查看当前状态。需要比较两个时点时，在正常工作中分别使用 `--record`。可加 `--thread <已有会话ID>` 指定本项目的会话。
+在 App 项目根运行上面的诊断脚本。使用 `--compare` 只读对比最近一次记录与当前状态。结果含基线时间 `baseline_utc`、当前脱敏观测 `sample`、对比结论 `comparison`、增量 `delta` 和下一步 `action`。没有基线、任一端证据不足、计数回退或错误分类显示记录不连续时，`delta` 为空。核实变化后，按需用 `--record` 保存新的基线。
 
 ```powershell
 python -X utf8 -I -B $diagnose --record
+python -X utf8 -I -B $diagnose --compare
 python -X utf8 -I -B $diagnose --history
 ```
 

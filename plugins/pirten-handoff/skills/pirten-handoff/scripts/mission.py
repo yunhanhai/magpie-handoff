@@ -501,6 +501,38 @@ def _track_source(state, session, include_interrupted=False):
         state.setdefault("sources", {})[session] = anchor
 
 
+def _track_handoff(state, args):
+    """Recover an unlinked ordinary intake only from the verified Desktop parent."""
+    if ("coordination" in state or state.get("source_map") or _source_lines(state)
+            or set(state["sources"]) != {args.session} or state["id"] != args.id
+            or not Path(state["project"]).samefile(args.project)):
+        raise ValueError("只适用于尚无用户来源的普通交接首轮，已有来源请直接复核")
+    verified = _relay().delegation(_home(), Path.cwd(), args.session, args.include_handoff,
+                                   intake_project=args.project)
+    intake = (verified or {}).get("intake", {})
+    if not intake or intake["id"] != args.id:
+        raise ValueError("请核对原任务编号、来源项目、派发和接手回执")
+    source, parent = intake["source"], intake["turn"]
+    with _turn_history() as db:
+        db.execute("BEGIN")
+        latest = ("SELECT turn_id,status,rollout_ordinal FROM thread_turns WHERE thread_id=? "
+                  "ORDER BY rollout_ordinal DESC LIMIT 1")
+        target = db.execute(latest, (args.session,)).fetchone()
+        origin = db.execute(latest, (source,)).fetchone()
+        if (not target or target[:2] != (verified["delegated_turn"], "inProgress")
+                or target[0] != state["sources"][args.session]["turn"]
+                or not origin or origin[:2] != (parent, "completed")):
+            raise ValueError("来源须已完成且未开始新轮次，接手首轮须仍在执行")
+        rows = db.execute("SELECT item_id,item_json FROM thread_items WHERE thread_id=? AND turn_id=? "
+                          "AND item_type='userMessage' AND rollout_ordinal>=?", (source, parent, origin[2])).fetchall()
+    content = json.loads(rows[0][1])["content"] if len(rows) == 1 else []
+    if (len(content) != 1 or not isinstance(content[0].get("text"), str)
+            or hashlib.sha256(content[0]["text"].strip().encode()).hexdigest() != intake["sha256"]):
+        raise ValueError("原始用户输入不唯一或与登记指纹不符，请人工核对")
+    state["sources"][source] = dict(turn=parent, start=origin[2], closed=[rows[0][0]])
+    _event(state, "handoff_source_enrolled", session=args.session, source=source, turn=parent)
+
+
 def _source_lines(state):
     """Read only user items from the enrolled turns. Persist references and hashes, never their text."""
     lines = []
@@ -559,14 +591,20 @@ def reconcile(args):
             raise ValueError("只允许正在执行的任务持有者复核来源")
         enrolled = args.session in state.get("sources", {})
         include = getattr(args, "include_interrupted", False)
+        handoff = getattr(args, "include_handoff", None)
+        if handoff and (include or args.review_file or not enrolled or not handoff.is_absolute()
+                        or args.session != os.environ.get("CODEX_THREAD_ID")):
+            raise ValueError("须由已登记的接手会话单独提供当前首轮记录绝对路径，再逐行复核")
         if include and (args.review_file or args.session != os.environ.get("CODEX_THREAD_ID")):
             raise ValueError("须由当前会话先单独纳入连续中断轮，再逐行复核")
         _track_source(state, args.session, include)
+        if handoff:
+            _track_handoff(state, args)
         review = _review(state)
         if review["mode"] != "desktop":
             raise ValueError("没有当前会话可核实的来源记录")
         if not args.review_file:
-            if not enrolled or include:
+            if not enrolled or include or handoff:
                 _write(path, state)
             return review
         data = json.loads(args.review_file.read_text(encoding="utf-8-sig"))
@@ -2320,6 +2358,8 @@ def main():
     review.add_argument("--session", required=True)
     review.add_argument("--review-file", type=Path)
     review.add_argument("--include-interrupted", action="store_true", help="补查认领前紧邻的中断轮次")
+    review.add_argument("--include-handoff", type=Path, metavar="TRANSCRIPT",
+                        help="接手首轮缺少来源时，用当前会话记录绝对路径核对上游未建档的普通任务")
     review.set_defaults(handler=reconcile)
     common(take); take.add_argument("--task", required=True); take.add_argument("--session", required=True); take.set_defaults(handler=claim)
     for name in ("handoff", "resume"):

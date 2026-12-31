@@ -321,18 +321,23 @@ def clean_route(row):
             and not row.get("err") and outcome(row.get("stop")) not in FAILED)
 
 
-def session_rows(path, tid):
+def session_rows(path, tid, *, evidence=None):
     """Use the same bounded, read-only route window for the Hook and diagnostics."""
     key = tid.encode("ascii")
     with path.open("rb") as stream:
         size = stream.seek(0, 2)
-        stream.seek(max(0, size - 16 * 1024 * 1024))
+        start = max(0, size - 16 * 1024 * 1024)
+        if evidence is not None:
+            evidence.update(window_limited=bool(start), invalid_rows=0)
+        stream.seek(start)
         for line in stream:
             if key not in line:
                 continue
             try:
                 row = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
+                if evidence is not None:
+                    evidence["invalid_rows"] += 1
                 continue
             if (isinstance(row, dict) and row.get("provider") in ("pirten", "pirten-fix")
                     and row.get("host") in PIRTEN_LOG_HOSTS and row.get("ep") == "/v1/responses"
@@ -453,7 +458,7 @@ def counter_path(folder, legacy, project=None):
     return current
 
 
-def delegation(home, cwd, tid, transcript):
+def delegation(home, cwd, tid, transcript, *, intake_project=None):
     """Match the first Desktop creation event to an acknowledged, claimed dispatch."""
     path = desktop_path(transcript)
     if (not path.is_relative_to(home / "sessions") or not path.name.endswith(tid + ".jsonl")
@@ -534,7 +539,8 @@ def delegation(home, cwd, tid, transcript):
         return dict(delegated_turn=turn, delegated_model=model, delegated_from=source,
                     handoff_depth=old.get("handoff_depth", 0) + 1, worker_mission=ref["id"])
     if (old.get("handoff_state") != "created" or old.get("target_thread") != tid
-            or old.get("disable_auto") or old.get("active_subagents") or not ID.fullmatch(parent)
+            or old.get("disable_auto") or old.get("delivery_input_changed")
+            or old.get("active_subagents") or not ID.fullmatch(parent)
             or old.get("auto_offered") != parent
             or (old.get("user_turn") or old.get("delegated_turn") or old.get("recovered_turn")) != parent
             or (old.get("user_model") or old.get("delegated_model") or old.get("recovered_model")) != model
@@ -542,14 +548,32 @@ def delegation(home, cwd, tid, transcript):
         return None
     note = folder / old["reserved_note"]
     sha = old["reserved_digest"]
-    if (note.stat().st_size > 100_000 or digest(note.read_bytes()) != sha
-            or note.with_suffix(".claimed").read_text(encoding="ascii").strip() != tid
+    if note.stat().st_size > 100_000 or note.is_symlink() or note.resolve() != note:
+        return None
+    raw = note.read_bytes()
+    if (digest(raw) != sha or receipt_owner(note) != tid
             or not creation[match.end():].startswith((
                 f"请用 $pirten-handoff 核对交接文件「{note}」。 SHA256={sha}。",
                 f"请用 $magpie-handoff 核对交接文件「{note}」。 SHA256={sha}。"))):
         return None
-    return dict(delegated_turn=turn, delegated_model=model, delegated_from=source,
-                handoff_depth=old.get("handoff_depth", 0) + 1)
+    result = dict(delegated_turn=turn, delegated_model=model, delegated_from=source,
+                  handoff_depth=old.get("handoff_depth", 0) + 1)
+    if intake_project is not None:
+        # Source enrolment follows a completed claim. Git may already include the target's work.
+        intake = old.get("intake") or {}
+        header, checksum, payload = raw.decode().split("\n", 2)
+        if header != HEADER or digest(payload.encode()) != checksum:
+            return None
+        meta = json.loads(payload.split("\n", 1)[0])
+        if (old.get("user_turn") != parent or old.get("follow") or intake.get("linked")
+                or intake.get("source") != source or intake.get("turn") != parent
+                or intake.get("id") != "work-" + parent or old.get("pause_turn") == parent
+                or meta.get("source") != source or meta.get("turn") != note.stem
+                or not Path(meta["project"]).samefile(cwd)
+                or not scope(Path(cwd).resolve(), meta["repo"]).samefile(intake_project)):
+            return None
+        result["intake"] = intake
+    return result
 
 
 def verified_delegation(home, cwd, tid, transcript):
@@ -716,7 +740,10 @@ def session_state(folder, legacy, approval=None, mode=DEFAULT_CONTINUE_MODE, on_
                           verified_requests=max(routes.total, result.get("identified_hook_requests", 0)),
                           upstream_200=routes.upstream_200 if routes.total else None,
                           hard_stop=bool(state.get("hard_stop")))
-            if (state.get("hard_stop") or result["route_incomplete"] or state.get("failed_turn")
+            active_turn = (state.get("user_turn") or state.get("delegated_turn")
+                           or state.get("root_turn") or state.get("recovered_turn"))
+            if (state.get("hard_stop") or result["route_incomplete"]
+                    or (state.get("failed_turn") and (not active_turn or state["failed_turn"] == active_turn))
                     or state["n"] >= request_threshold or state["tokens"] >= token_threshold):
                 result["recovery_link"] = new_chat_from_thread(Path.cwd(), folder.name)
         if approval:
@@ -956,6 +983,10 @@ def dispatch(home, folder, note, sha256, target=None):
             raise ValueError("当前会话缺少 Hook 记录")
         state = json.loads(row[0])
         if target:
+            # Recheck under the same lock as a racing claim before recording the target.
+            owner = receipt_owner(note)
+            if owner and owner != target:
+                raise ValueError("接手回执与目标不符，先核对原目标，不得重发")
             if (state.get("handoff_state") != "reserved" or state.get("reserved_note") != note.name
                     or state.get("reserved_digest") != sha256):
                 raise ValueError("没有匹配的发送登记")
@@ -963,7 +994,7 @@ def dispatch(home, folder, note, sha256, target=None):
         else:
             if (state.get("handoff_state") not in ("offered", "offered_stop")
                     or state.get("stop_reason") == "reload_required"
-                    or state.get("reserved_note") or state.get("disable_auto")
+                    or state.get("reserved_note") or state.get("disable_auto") or receipt_owner(note)
                     or not state.get("auto_offered")
                     or (state.get("user_turn") or state.get("delegated_turn") or state.get("recovered_turn")) != state["auto_offered"]
                     or state.get("active_subagents") or state.get("hard_stop")
@@ -973,7 +1004,8 @@ def dispatch(home, folder, note, sha256, target=None):
                 raise ValueError("自动交接未触发、已撤销、已登记或当前不可用")
             if state.get("offer_revision", 0) != checked.get("offer_revision", 0):
                 raise ValueError("保存后有新输入，先核对最新要求，再重新保存交接摘要")
-            if "offer_model" in state and (not state["offer_model"] or state.get("user_model") != state["offer_model"]):
+            if state.get("offer_context_changed") or ("offer_model" in state and (
+                    not state["offer_model"] or state.get("user_model") != state["offer_model"])):
                 raise ValueError("模型已变化或处于计划模式，原交接不能派发")
             if state.get("recovered_turn"):
                 live = live_composer(home, folder.name, Path(state["recovery_transcript"]), Path.cwd())
@@ -1140,6 +1172,43 @@ def save(note, cwd, source, turn, body, repo=".", require_context=False, marker=
                 link=new_chat(root, note, expected))
 
 
+def receipt_owner(note):
+    receipt = note.with_suffix(".claimed")
+    if receipt.is_symlink() or receipt.resolve() != receipt:
+        raise ValueError("接手记录不能重定向")
+    try:
+        with receipt.open("rb") as stream:
+            raw = stream.read(65)
+    except FileNotFoundError:
+        return None
+    owner = raw.decode("ascii").strip()
+    if len(raw) > 64 or not ID.fullmatch(owner) or owner == note.parent.name:
+        raise ValueError("接手记录异常，先核对原任务")
+    return owner
+
+
+@contextmanager
+def claim_guard(note, checksum, current):
+    """Serialize a claim with cancellation and App acknowledgement, including early claims."""
+    counter = note.parent / "counts.db"
+    if not counter.is_file():
+        yield  # Standalone/manual handoff without a Hook database.
+        return
+    if counter.resolve() != counter or counter.is_symlink():
+        raise ValueError("来源计数库不能重定向")
+    with closing(sqlite3.connect(counter.as_uri()+"?mode=rw", uri=True, timeout=2)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT data FROM state WHERE id=1").fetchone()
+        state = json.loads(row[0]) if row else {}
+        if state.get("reserved_note") == note.name:
+            delivery = state.get("handoff_state"), state.get("target_thread")
+            if (state.get("reserved_digest") != checksum or state.get("disable_auto")
+                    or state.get("delivery_input_changed") or state.get("active_subagents")
+                    or delivery not in (("reserved", None), ("created", current))):
+                raise ValueError("派发已撤销、输入变化或目标不符，请先核对来源会话和原目标")
+        yield
+
+
 def check(note, cwd, expected=None, claim=False, *, delivered_to=None):
     note = Path(note)
     if note.is_symlink():
@@ -1176,23 +1245,24 @@ def check(note, cwd, expected=None, claim=False, *, delivered_to=None):
     directory = scope(root, meta["repo"])
     current = os.environ.get("CODEX_THREAD_ID", "")
     receipt = note.with_suffix(".claimed")
-    if receipt.exists() and receipt.is_symlink():
-        raise ValueError("接手记录不能是符号链接")
+    owner = receipt_owner(note)
     # Only the acknowledgement of an already claimed, reserved delivery may
     # race with the target's own edits. All checks and claims still compare Git.
-    acknowledged = (delivered_to and not claim and receipt.is_file()
-                    and receipt.read_text(encoding="ascii").strip() == delivered_to)
+    acknowledged = delivered_to and not claim and owner == delivered_to
     if not acknowledged and meta["git"] != snapshot(directory):
         raise ValueError("Git 分支、提交或工作区状态已变化，核对差异后重新生成交接")
     if claim:
         if not ID.fullmatch(current) or current == meta["source"]:
             raise ValueError("接手需要新的 Codex 会话 ID")
-        try:
-            with receipt.open("x", encoding="ascii") as file:
-                file.write(current)
-        except FileExistsError:
-            pass
-    owner = receipt.read_text(encoding="ascii").strip() if receipt.exists() else None
+        with claim_guard(note, digest(raw), current):
+            try:
+                with receipt.open("x", encoding="ascii") as file:
+                    file.write(current)
+            except FileExistsError:
+                pass
+            owner = receipt_owner(note)
+            if owner is None:
+                raise ValueError("未能读取接手回执，先核对原任务")
     if owner is not None and (not ID.fullmatch(owner) or owner != (delivered_to or current)):
         raise ValueError("已由其他会话接手或接手记录异常，先核对原任务")
     return dict(ok=True, claimed_by=owner, sha256=digest(raw), **meta, summary=body.strip())
@@ -1289,7 +1359,7 @@ def main():
                                   route_gap=routes.total, errors=routes.errors, hard_stop=routes.limited,
                                   requests_remaining=max(0, result["request_threshold"] - routes.total))
                 diag = diagnostic_module()
-                diag.report(result, home, folder, args.host, budget_advice)
+                diag.report(result, home, folder, receipt_owner, args.host, budget_advice)
                 if args.action == "doctor" or args.baseline or args.expect_mission:
                     diag.doctor(result, folder, args.baseline, args.expect_mission)
     except (OSError, ValueError, KeyError, AttributeError, TypeError, subprocess.SubprocessError,

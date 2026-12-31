@@ -193,16 +193,17 @@ class Hooks(unittest.TestCase):
                         parent_thread_id=str(uuid4()))
         self.assertEqual({}, self.send(prompt=h.ARM))
 
-    def claimed_delegation(self):
-        self.relay("config", "--auto-handoff", "project", "--continue-mode", "user")
-        self.send(prompt="完成原任务")
+    def claimed_delegation(self, intake=None, repo="."):
+        mode = ("--continue-mode", "both", "--continue-on-stop", "bounded") if intake else ("--continue-mode", "user")
+        self.relay("config", "--auto-handoff", "project", *mode)
+        self.send(prompt=intake or "完成原任务")
         self.count(h.TOKENS)
         self.assertIn("dispatch", str(self.send("PostToolUse")))
         source, parent = self.session, self.turn
         target = str(uuid4())
         note = self.data / source / (str(uuid4()) + ".md")
         body = "\n".join("- " + k + "　已核对" for k in h.FIELDS + h.CONTEXT_FIELDS)
-        saved = h.save(note, self.cwd, source, note.stem, body)
+        saved = h.save(note, self.cwd, source, note.stem, body, repo=repo)
         args = ("--file", str(note), "--sha256", saved["sha256"])
         self.relay("dispatch", *args)
         self.relay("dispatch", *args, "--created", target)
@@ -1002,6 +1003,94 @@ class Hooks(unittest.TestCase):
             saved = self.relay("save", "--require-context", "--summary", str(summary))
             self.relay("dispatch", "--file", saved["file"], "--sha256", saved["sha256"], ok=False)
         self.assertNotIn("reserved_note", self.read_state())
+
+    def pending_dispatch(self):
+        self.relay("config", "--auto-handoff", "project")
+        self.send(prompt="核对当前进度和剩余验收")
+        self.count(h.TOKENS)
+        self.assertIn("dispatch", str(self.send("PostToolUse")))
+        note = self.data / self.session / (str(uuid4()) + ".md")
+        body = "\n".join("- " + k + "　已核对" for k in h.FIELDS + h.CONTEXT_FIELDS)
+        saved = h.save(note, self.cwd, self.session, note.stem, body)
+        return "--file", str(note), "--sha256", saved["sha256"]
+
+    def test_pending_dispatch_requires_current_root_context(self):
+        args = self.pending_dispatch()
+        for name, changes in (("PostToolUse", dict(model="pirten/other")),
+                              ("Stop", dict(permission_mode="plan")),
+                              ("PostModelRequest", dict(model="pirten/other", request_id=str(uuid4())))):
+            with self.subTest(event=name):
+                self.send(name, **changes)
+                self.send("PostToolUse", turn_id=str(uuid4()))
+                self.assertIn("offer_context_changed", self.relay("status")["auto_blockers"])
+                self.relay("dispatch", *args, ok=False)
+                self.assertNotIn("reserved_note", self.read_state())
+                self.assertNotIn("create_thread", str(self.send("PostToolUse")))
+        self.count(100, agent_id=str(uuid4()), model="pirten/other")
+        self.assertEqual("reserved", self.relay("dispatch", *args)["handoff_state"])
+
+    def test_reserved_cancellation_keeps_acknowledgement_but_blocks_claim(self):
+        args = self.pending_dispatch()
+        self.relay("dispatch", *args)
+        self.send(prompt=h.DISARM)
+        status = self.relay("status")
+        self.assertTrue(status["session_disabled"])
+        self.assertEqual("reserved", status["handoff_state"])
+        self.relay("dispatch", *args, ok=False)
+        target = str(uuid4())
+        self.assertEqual(target, self.relay("dispatch", *args, "--created", target)["target_thread"])
+        self.send(prompt=h.DISARM)
+        self.assertEqual("created", self.relay("status")["handoff_state"])
+        self.session = target
+        self.relay("check", *args, "--claim", ok=False)
+        self.assertFalse(Path(args[1]).with_suffix(".claimed").exists())
+
+    def test_offer_from_an_earlier_turn_cannot_be_dispatched(self):
+        args = self.pending_dispatch()
+        self.turn = str(uuid4())
+        self.send(prompt="继续复核其余验收")
+        self.assertIn("offer_turn_changed", self.relay("status")["auto_blockers"])
+        self.relay("dispatch", *args, ok=False)
+
+    def test_cancel_after_early_claim_allows_only_original_acknowledgement(self):
+        args = self.pending_dispatch()
+        source, target = self.session, str(uuid4())
+        self.relay("dispatch", *args)
+        self.session = target
+        self.relay("check", *args, "--claim")
+        self.session = source
+        self.send(prompt=h.DISARM)
+        self.assertEqual("pending_confirmation", self.relay("status")["takeover"])
+        self.relay("dispatch", *args, "--created", str(uuid4()), ok=False)
+        self.relay("dispatch", *args, "--created", target)
+        status = self.relay("status")
+        self.assertTrue(status["session_disabled"])
+        self.assertEqual("claimed", status["takeover"])
+
+    def test_reserved_input_change_and_wrong_target_never_take_receipt(self):
+        args = self.pending_dispatch()
+        source, target = self.session, str(uuid4())
+        self.relay("dispatch", *args)
+        self.relay("dispatch", *args, "--created", target)
+        self.session = str(uuid4())
+        self.relay("check", *args, "--claim", ok=False)
+        self.session = source
+        self.send(prompt="补充验收条件后再继续")
+        self.session = target
+        self.relay("check", *args, "--claim", ok=False)
+        self.assertFalse(Path(args[1]).with_suffix(".claimed").exists())
+
+    def test_new_turn_does_not_recommend_recovery_for_an_old_failure(self):
+        self.send(prompt="验证原任务")
+        self.count(1200, status="failed", error="503 timeout")
+        self.assertIn("recovery_link", self.relay("status"))
+        self.turn = str(uuid4())
+        self.send(prompt="检查新的工作范围")
+        status = self.relay("status")
+        self.assertNotIn("failed_turn", status["auto_blockers"])
+        self.assertNotIn("recovery_link", status)
+        self.assertEqual("historical", status["failure_scope"])
+        self.assertEqual("awaiting_success", status["last_failure"]["recovery"])
 
     def test_dispatch_rechecks_note_before_recording_created_thread(self):
         self.relay("config", "--auto-handoff", "project", "--continue-mode", "user")

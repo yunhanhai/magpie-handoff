@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -84,6 +85,45 @@ class RouteDiagnostics(unittest.TestCase):
             diagnose.record(path, lambda: sample)
         self.assertEqual(raw, path.read_text(encoding="utf-8"))
 
+    def test_damaged_route_rows_prevent_an_apparent_match(self):
+        self.write({})
+        with self.log.open("ab") as log:
+            log.write(b'\n{"session":"' + self.tid.encode() + b'","err":"PRIVATE')
+        result = self.health(1, 0)
+        self.assertEqual("partial_or_changed", result["scope"])
+        self.assertEqual(1, result["invalid_rows"])
+        self.assertIsNone(result["routes_minus_identified"])
+        self.assertNotIn("PRIVATE", str(result))
+        self.write({})
+        with self.log.open("ab") as log:
+            log.write(b'\n{"session":"' + str(uuid4()).encode() + b'"')
+        self.assertEqual("matching_counts", self.health(1, 0)["scope"])
+
+    def test_history_checks_semantics_before_writing_or_replaying(self):
+        path = self.home / "journal.json"
+        def sample(rows):
+            return diagnose.observation(dict(identified_hook_requests=rows,
+                route_health=dict(scope="matching_counts", rows=rows, errors=0, trailing_errors=0)))
+        for n in (1, 2):
+            diagnose.record(path, lambda: sample(n))
+        original = path.read_bytes()
+        with self.assertRaises(ValueError):
+            diagnose.record(path, lambda: dict(sample(3), errors=2))
+        self.assertEqual(original, path.read_bytes())
+        for change in ("comparison", "rows", "scope", "duplicate"):
+            data = json.loads(original)
+            if change == "comparison":
+                data[1]["comparison"] = "caught_up"
+            elif change == "duplicate":
+                data[1]["sample"] = data[0]["sample"]
+            else:
+                data[1]["sample"][change] = 0 if change == "rows" else "no_rows"
+            raw = json.dumps(data).encode()
+            path.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                diagnose.record(path, lambda: sample(3))
+            self.assertEqual(raw, path.read_bytes())
+
     def test_observation_has_strict_output_fields(self):
         record = diagnose.observation(dict(directory="PRIVATE", last_failure="PRIVATE",
             route_health=dict(scope="matching_counts", rows=1, errors=1,
@@ -137,6 +177,80 @@ class RouteDiagnostics(unittest.TestCase):
         self.assertIn("尚未达到", brief(auto_blockers=["below_threshold"]))
         self.assertIn("主机", brief(host_ready=False))
         self.assertIn("无需点击", brief(auto_blockers=["below_threshold"]))
+
+    def test_brief_distinguishes_old_failure_and_inflight_cancellation(self):
+        status = dict(auto_handoff="all", auto_blockers=["below_threshold"], failure_scope="historical",
+                      last_failure={"recovery": "awaiting_success", "reason": "PRIVATE"})
+        value = diagnose.brief_status(status)
+        self.assertIn("历史", value)
+        self.assertNotIn("等待请求恢复", value)
+        self.assertNotIn("PRIVATE", value)
+        self.assertIsNone(diagnose.observation(status)["recovery"])
+        status.update(handoff_state="reserved", session_disabled=True, auto_blockers=["disabled", "reserved"])
+        value = diagnose.brief_status(status)
+        self.assertIn("取消", value)
+        self.assertIn("不要重复", value)
+        self.assertIn("原目标", value)
+        status.update(handoff_state="created", session_disabled=False, auto_blockers=["delivery_input_changed"])
+        self.assertIn("新输入", diagnose.brief_status(status))
+        status.update(handoff_state="offered", auto_blockers=["offered", "offer_context_changed"])
+        self.assertIn("模型", diagnose.brief_status(status))
+        status.update(handoff_state="idle", auto_blockers=["unverified_turn", "runtime_unobserved"])
+        self.assertIn("项目根目录", diagnose.brief_status(status))
+
+    def test_compare_excludes_rotated_counters_and_incomplete_baselines(self):
+        status = dict(identified_hook_requests=10, logged_hook_failures=2,
+                      route_health=dict(scope="matching_counts", rows=10, errors=1,
+                                        by_reason={"transient": 1}, trailing_errors=0))
+        sample = diagnose.observation(status)
+        for change in (dict(hook_failures=3), dict(identified=11),
+                       dict(by_reason={"unknown": 1}), dict(errors=0, by_reason={})):
+            prior = [dict(utc="2026-01-01T00:00:00+00:00", sample=dict(sample, **change))]
+            result = diagnose.compare_latest(status, prior)
+            self.assertEqual("discontinuous", result["comparison"])
+            self.assertIsNone(result["delta"])
+        prior = [dict(utc="2026-01-01T00:00:00+00:00", sample=dict(sample, scope="partial_or_changed"))]
+        self.assertEqual("insufficient", diagnose.compare_latest(status, prior)["comparison"])
+
+    def test_compare_cli_never_writes_and_suppresses_unreliable_deltas(self):
+        env = dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home), CODEX_HOME=str(self.home),
+                   CODEX_THREAD_ID=self.tid, AGENT_SKILL_STATE_DIR=str(self.home / "state"))
+        def run(*args, ok=True):
+            proc = subprocess.run([sys.executable, "-X", "utf8", "-I", "-B", str(SCRIPT), "--compare", *args],
+                                  cwd=self.cwd, env=env, capture_output=True, timeout=12)
+            self.assertEqual(0 if ok else 2, proc.returncode, proc.stderr)
+            text = (proc.stdout if ok else proc.stderr).decode()
+            for private in ("PRIVATE", self.tid, str(self.home), "pirten-fix"):
+                self.assertNotIn(private, text)
+            return text
+        self.assertIn("--record", run("--brief"))
+        self.assertFalse((self.home / "state").exists())
+        for flag in ("--history", "--record"):
+            run(flag, ok=False)
+        with patch.object(os, "environ", env), patch.object(Path, "cwd", return_value=self.cwd):
+            path = diagnose.journal_path(self.tid)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path.parent / "counts.db")
+        self.addCleanup(db.close)
+        with db:
+            db.execute("CREATE TABLE state(id INTEGER PRIMARY KEY, data TEXT)")
+            db.execute("INSERT INTO state VALUES(1,?)", (json.dumps(dict(n=2, tokens=10)),))
+            db.execute("CREATE TABLE seen(request,attempt)")
+            db.executemany("INSERT INTO seen VALUES(?,1)", [("a",), ("b",)])
+        db.close()
+        prior = diagnose.observation(dict(identified_hook_requests=0, route_health=dict(
+            scope="matching_counts", rows=1, errors=0, trailing_errors=0)))
+        diagnose.record(path, lambda: prior)
+        original = path.read_bytes()
+        self.write({}, dict(status=502, err="PRIVATE"))
+        result = json.loads(run())
+        self.assertEqual("caught_up", result["comparison"])
+        self.assertEqual((1, 2, 1), tuple(result["delta"][k] for k in ("rows", "identified", "errors")))
+        self.assertIn("已追平", run("--brief"))
+        self.assertIn("错误 +1", run("--brief"))
+        self.log.unlink()
+        self.assertIsNone(json.loads(run())["delta"])
+        self.assertEqual(original, path.read_bytes())
 
     def test_brief_cli_empty_record_recent_and_invalid_combinations(self):
         env = dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home), CODEX_HOME=str(self.home),

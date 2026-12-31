@@ -321,6 +321,21 @@ def during_request(db, home, ev, state, routes, schedule):
     return at_during_request(db, state, routes, schedule)
 
 
+def observe_offer(state, event):
+    """Only a fresh root callback in the offered turn can confirm its context."""
+    if (state.get("auto_offered") != event["turn_id"]
+            or state.get("handoff_state") not in ("offered", "offered_stop")
+            or event.get("agent_id") or event.get("agent_type")):
+        return
+    expected = state.get("user_model") or state.get("delegated_model") or state.get("recovered_model")
+    mode = event.get("permission_mode")
+    if event["model"] != expected or mode == "plan":
+        state["offer_context_changed"] = True
+    elif mode:
+        # Model callbacks may omit the permission mode. Never infer an exit from plan.
+        state.pop("offer_context_changed", None)
+
+
 def handle(ev, home, data, usage):
     tid = identify(ev, home, data)
     if not tid or not pirten_route(usage, ev.get("model")):
@@ -370,6 +385,8 @@ def handle(ev, home, data, usage):
                     s["subagent_n"] = s.get("subagent_n", 0) + 1
                 value = (ev.get("token_usage") or {}).get("input_tokens")
                 timely = not subagent and not other_turn and not late_attempt
+                if timely and ev.get("kind") in ("sampling", "completion", None):
+                    observe_offer(s, ev)
                 if timely and type(value) is int and value > 0:
                     if s.get("follow"):
                         s["input_window"] = (s.get("input_window", []) + [value])[-4:]
@@ -396,6 +413,8 @@ def handle(ev, home, data, usage):
             active.discard(agent_id)
             s["active_subagents"] = sorted(active)
         elif name in ("UserPromptSubmit", "PostToolUse", "Stop"):
+            if name != "UserPromptSubmit":
+                observe_offer(s, ev)
             line = ""
             mode, on_stop = continuation_settings(home)
             limit, schedule = continuation_limits(home, on_stop)
@@ -420,6 +439,9 @@ def handle(ev, home, data, usage):
                 s.pop("approval_turn", None)
             if name == "UserPromptSubmit":
                 line = (ev.get("prompt") or "").strip()
+                if s.get("reserved_note"):
+                    # Keep the delivery identity for --created, but the old input is no longer current.
+                    s["delivery_input_changed"] = True
                 pending_offer = (s.get("auto_offered") == turn and
                                  s.get("handoff_state") in ("offered", "offered_stop"))
                 if pending_offer:
@@ -481,9 +503,12 @@ def handle(ev, home, data, usage):
                     s.pop("approval_turn", None)
                 if line == DISARM:
                     s["disable_auto"] = True
-                    s["handoff_state"] = "cancelled"
+                    if not s.get("reserved_note"):
+                        s["handoff_state"] = "cancelled"
                     s["mute"] = turn
                     result["systemMessage"] = "已取消本会话的自动交接。"
+                    if s.get("reserved_note"):
+                        result["systemMessage"] += "已有派发登记，请核对原目标是否收到，切勿重发。"
                 elif line == ARM and s.get("asked") != turn and ev.get("permission_mode") != "plan":
                     s.pop("disable_auto", None)
                     s["auto"] = model

@@ -9,6 +9,64 @@ import test_bounded
 import mission
 
 
+class HandoffSource(unittest.TestCase):
+    def test_handoff_intake_requires_matching_receipt_turn_and_input(self):
+        env = test_bounded.Bounded()
+        env.setUp()
+        self.addCleanup(env.doCleanups)
+        f = env.f
+        source, parent, item = f.session, f.turn, str(uuid4())
+        prompt = "优化私有验收流程\n并核对结果"
+        note = f.claimed_delegation(prompt, env.project.name)
+        f.count(1200)
+        db = sqlite3.connect(f.home/"thread_history_1.sqlite")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE thread_turns(thread_id,turn_id,status,rollout_ordinal)")
+        db.execute("CREATE TABLE thread_items(thread_id,turn_id,item_type,item_id,item_json,rollout_ordinal)")
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'inProgress',1)", (f.session, f.turn))
+        db.execute("INSERT INTO thread_turns VALUES(?,?,'inProgress',10)", (source, parent))
+        db.execute("INSERT INTO thread_items VALUES(?,?,'userMessage',?,?,11)",
+                   (source, parent, item, json.dumps(dict(content=[dict(text=prompt)]))))
+        db.commit()
+
+        def cli(*args, ok=True):
+            return env.mission(*args, mission_id="work-" + parent, ok=ok)
+
+        cli("begin", "--session", f.session, "--objective", "核对流程", "--requirements", "优化流程")
+        status = cli("status", "--verbose")
+        self.assertEqual(0, status["source_review"]["count"])
+        file = Path(status["file"])
+        original = file.read_bytes()
+        args = ("reconcile", "--task", status["task_list"][0]["id"], "--session", f.session)
+        enroll = (*args, "--include-handoff", str(f.transcript))
+        cli(*enroll, ok=False)
+        db.execute("UPDATE thread_turns SET status='completed' WHERE thread_id=?", (source,))
+        db.commit()
+        receipt = note.with_suffix(".claimed")
+        receipt.write_text(str(uuid4()), encoding="ascii")
+        cli(*enroll, ok=False)
+        receipt.write_text(f.session, encoding="ascii")
+        db.execute("UPDATE thread_items SET item_json=?", (json.dumps(dict(content=[dict(text="改动")])),))
+        db.commit()
+        cli(*enroll, ok=False)
+        self.assertEqual(original, file.read_bytes())
+        db.execute("UPDATE thread_items SET item_json=?", (json.dumps(dict(content=[dict(text=prompt)])),))
+        db.commit()
+        review = cli(*enroll)
+        keys = [row["key"] for row in review["pending"]]
+        self.assertEqual([f"{source}/{item}/1/{i}" for i in (1, 2)], keys)
+        self.assertNotIn("私有", file.read_text(encoding="utf-8"))
+        cli(*enroll, ok=False)
+        mapping = f.home/"map.json"
+        mapping.write_text(json.dumps(dict(revision=review["revision"],
+                           items={key:dict(requirements=[1]) for key in keys})), encoding="utf8")
+        self.assertFalse(cli(*args, "--review-file", str(mapping))["review"]["unmapped"])
+        db.execute("INSERT INTO thread_items VALUES(?,?,'userMessage',?,?,12)",
+                   (f.session, f.turn, str(uuid4()), json.dumps(dict(content=[dict(text="新要求")]))))
+        db.commit()
+        self.assertEqual(1, len(cli("status", "--verbose")["source_review"]["pending"]))
+
+
 class SourceReview(unittest.TestCase):
     def setUp(self):
         self.env = test_bounded.Bounded()

@@ -46,8 +46,9 @@ def route_health(path, tid, status):
     total = errors = stream_errors = trailing = longest = 0
     counts = Counter()
     failure = failed_stream = None
+    evidence = {}
     try:
-        for total, row in enumerate(relay.session_rows(path, tid), 1):
+        for total, row in enumerate(relay.session_rows(path, tid, evidence=evidence), 1):
             code = http_code(row.get("status"))
             upstream = http_code(row.get("upstream_status"))
             stream = (row.get("provider"), row.get("model"), row.get("kind"), row.get("request_type"),
@@ -72,12 +73,14 @@ def route_health(path, tid, status):
                 pass
     except OSError:
         return dict(scope="unavailable", last_failure=None)
-    matches = total == status.get("route_requests") and errors == status.get("errors")
+    matches = (not evidence["invalid_rows"] and total == status.get("route_requests")
+               and errors == status.get("errors"))
     scope = ("matching_counts" if matches else "partial_or_changed") if total else "no_rows"
     seen = status.get("identified_hook_requests")
     return dict(scope=scope, rows=total, errors=errors, by_reason=dict(counts), last_failure=failure,
                 stream_errors=stream_errors, longest_error_run=longest, trailing_errors=trailing,
-                routes_minus_identified=total - seen if matches and seen is not None else None)
+                routes_minus_identified=total - seen if matches and total and seen is not None else None,
+                **evidence)
 
 
 REASONS = ("quota", "cancelled", "permanent_certificate", "permanent", "client_closed",
@@ -110,6 +113,8 @@ def observation(status):
         scope = "unavailable"
     failure = status.get("last_failure")
     recovery = failure.get("recovery") if isinstance(failure, dict) else None
+    if status.get("failure_scope") == "historical":
+        recovery = None
     handoff = status.get("handoff_state")
     reasons = route.get("by_reason") or {}
     return dict(scope=scope, rows=number(route.get("rows")), errors=number(route.get("errors")),
@@ -187,10 +192,19 @@ def read_history(path):
         raw = stream.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("记录过大")
-    data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+    except RecursionError as exc:
+        raise ValueError("记录嵌套过深") from exc
+    validate_history(data)
+    return data
+
+
+def validate_history(data):
     if not isinstance(data, list) or len(data) > MAX_HISTORY:
         raise ValueError("记录格式无效")
-    for item in data:
+    previous = None
+    for index, item in enumerate(data):
         if not isinstance(item, dict) or set(item) != {"utc", "sample", "comparison"}:
             raise ValueError("记录字段无效")
         stamp = item["utc"]
@@ -207,11 +221,21 @@ def read_history(path):
                 or not isinstance(item["comparison"], str) or item["comparison"] not in COMPARISONS):
             raise ValueError("记录内容无效")
         rows, errors, trailing = s["rows"], s["errors"], s["trailing_errors"]
-        if ((errors is not None and (rows is None or errors > rows or sum(s["by_reason"].values()) != errors))
+        if ((s["scope"] == "matching_counts" and (not rows or errors is None))
+                or (s["scope"] == "no_rows" and rows != 0)
+                or (s["scope"] == "unavailable" and rows is not None)
+                or (errors is not None and (rows is None or errors > rows or sum(s["by_reason"].values()) != errors))
                 or (errors is None and s["by_reason"])
-                or (trailing is not None and (errors is None or trailing > errors))):
+                or (trailing is not None and (errors is None or trailing > errors
+                                              or (errors == rows and trailing != errors)))):
             raise ValueError("记录的错误计数不一致")
-    return data
+        expected = compare_counts(s, previous)
+        if index == 0 and len(data) == MAX_HISTORY:
+            # Legacy full journals may refer to a baseline already evicted by the cap.
+            item["comparison"] = expected
+        elif item["comparison"] != expected or previous == s:
+            raise ValueError("相邻记录与对比结论不一致")
+        previous = s
 
 
 def record(path, collect):
@@ -220,12 +244,17 @@ def record(path, collect):
         data = read_history(path)
         # Capture under the same lock as the append to avoid out-of-order snapshots.
         sample = collect()
+        item = dict(utc=datetime.now(timezone.utc).isoformat(), sample=sample,
+                    comparison=compare_counts(sample, None))
+        validate_history([item])
         prior = data[-1]["sample"] if data else None
         comparison = compare_counts(sample, prior)
         if prior == sample:
             return dict(saved=False, sample=sample, comparison=comparison, count=len(data))
-        data.append(dict(utc=datetime.now(timezone.utc).isoformat(), sample=sample, comparison=comparison))
+        data.append(dict(item, comparison=comparison))
         data = data[-MAX_HISTORY:]
+        if len(data) == MAX_HISTORY:
+            data[0]["comparison"] = compare_counts(data[0]["sample"], None)
         temp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
@@ -247,7 +276,7 @@ def inspect_status(args, tid):
         command.extend(["--thread", args.thread])
     if args.host:
         command.extend(["--host", str(args.host)])
-    compact = args.record or args.brief
+    compact = args.record or args.brief or args.compare
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE if compact else None)
     if result.returncode:
         if compact:
@@ -267,6 +296,10 @@ def action_hint(status):
     blocked = set(status.get("auto_blockers") or [])
     if receipt == "receipt_mismatch":
         return "回执不符。请核对目标对话，不要重复创建。"
+    if state in ("reserved", "created") and (status.get("session_disabled") or "delivery_input_changed" in blocked):
+        reason = "已取消自动交接" if status.get("session_disabled") else "派发后有新输入"
+        delivery = "原目标已有回执" if receipt in ("claimed", "pending_confirmation") else "请核对原目标是否收到"
+        return f"{reason}，{delivery}。先核对两边进度，不要重复创建。"
     if state == "created":
         return "目标对话已接手。" if receipt == "claimed" else "目标已创建，等待接手。不要重复创建。"
     if state == "reserved" or receipt == "pending_confirmation":
@@ -281,11 +314,15 @@ def action_hint(status):
         return "任务已完成，无需交接。"
     if status.get("host_ready") is False:
         return "主机尚未就绪，请检查桌面端 Hook 审阅状态。"
+    if "runtime_unobserved" in blocked:
+        return "未观察到本会话的 Hook。请检查项目根目录和会话 ID，等待正常任务事件。"
     if "reload_required" in blocked:
         return "运行与安装版本不一致，请保存进度并重载宿主。"
     if status.get("auto_handoff") == "off" and not status.get("one_time_authorized"):
         return "自动交接已关闭。可查看 relay.py config --help。"
-    if blocked & {"offer_model_changed", "turn_or_model_mismatch", "plan_or_missing_model"}:
+    if "offer_turn_changed" in blocked:
+        return "提示来自上一轮，原摘要不能派发。请核对本轮输入和剩余工作。"
+    if blocked & {"offer_model_changed", "offer_context_changed", "turn_or_model_mismatch", "plan_or_missing_model"}:
         return "请核对当前轮次、模型和计划模式，暂不派发。"
     if "active_subagents" in blocked:
         return "等待并行任务停写，再核对进度。"
@@ -300,6 +337,10 @@ def action_hint(status):
         return "最新路由未正常结束，请核实进度，不要重发。"
     if "max_sessions" in blocked:
         return "会话名额已用完，请保留进度。"
+    if "unverified_turn" in blocked:
+        return "本轮来源尚未核实。接手首轮请核对来源对话和接手回执，不要重发输入。"
+    if blocked & {"conflict", "follow_conflict"}:
+        return "编排与本轮记录冲突，请用 mission.py status --verbose 核对任务和持有者。"
     if blocked & {"checkpoint_required", "chain_without_progress"}:
         return "缺少本轮进展，请先核实新的验收证据。"
     if blocked == {"below_threshold"}:
@@ -330,11 +371,22 @@ def brief_status(status):
     if status.get("session_disabled"):
         scope = "本会话已取消"
     lines = [f"自动交接（{scope}）  {action_hint(status)}", describe(sample, compare_counts(sample, None))]
+    if status.get("failure_scope") == "historical":
+        lines.append("最近的模型故障属于历史轮次，详情见完整状态中的 last_failure。")
+    route = status.get("route_health") or {}
+    if route.get("invalid_rows"):
+        lines.append("路由日志有损坏或未写完的记录，仅列可读计数，暂不比较。")
+    elif sample["scope"] != "matching_counts":
+        lines.append({"partial_or_changed": "两次读取的计数不一致，暂不判断趋势。",
+                      "no_rows": "未找到匹配的路由记录，无法判断历史故障。",
+                      "unavailable": "路由日志不可读，无法判断历史故障。"}[sample["scope"]])
+    if route.get("window_limited"):
+        lines.append("路由计数只覆盖日志末尾 16 MiB。")
     if set(status.get("auto_blockers") or []) == {"below_threshold"}:
         remaining = [f"{v} {unit}" for key, unit in (("requests_remaining", "次请求"), ("tokens_remaining", "输入词元"))
                      if (v := number(status.get(key))) is not None]
         if remaining:
-            lines.append("距离预警还差 " + " 或 ".join(remaining) + "，以先到者为准。")
+            lines.append("距离预警还差 " + " 或 ".join(remaining) + ("，以先到者为准。" if len(remaining) > 1 else "。"))
     return "\n".join(lines)
 
 
@@ -347,9 +399,44 @@ def brief_history(items):
     return "\n".join(lines)
 
 
+def compare_latest(status, history):
+    """Only count changes since the last saved, comparable observation."""
+    current = observation(status)
+    prior = history[-1] if history else None
+    previous = prior["sample"] if prior else None
+    result = dict(baseline_utc=prior["utc"] if prior else None, sample=current,
+                  comparison="insufficient", delta=None, action=action_hint(status))
+    if not comparable(previous) or not comparable(current):
+        return result
+    delta = {k: current[k] - previous[k] if None not in (current[k], previous[k]) else None
+             for k in ("rows", "identified", "errors", "hook_failures")}
+    # An equal row count can mask a rotated window. Never report negative growth as new work.
+    if (any(v is not None and v < 0 for v in delta.values()) or delta["errors"] > delta["rows"]
+            or any(current["by_reason"].get(k, 0) < n for k, n in previous["by_reason"].items())):
+        return dict(result, comparison="discontinuous")
+    return dict(result, comparison=compare_counts(current, previous), delta=delta)
+
+
+def brief_comparison(result):
+    lines = [result["action"]]
+    if not result["baseline_utc"]:
+        lines.append("暂无对照记录。需要比较时用 --record 保存一次观测，之后再用 --compare。")
+    else:
+        when = result["baseline_utc"][:19].replace("T", " ")
+        lines.append(f"与 {when} UTC 的记录相比，{COMPARISONS[result['comparison']]}。")
+        changes = result["delta"]
+        if changes is None:
+            lines.append("两次观测无法连续比较。用 --brief 核对当前状态，原记录已保留。")
+        else:
+            lines.append("  ·  ".join(f"{label} {changes[key]:+d}" for key, label in
+                         (("rows", "路由"), ("identified", "Hook"), ("errors", "路由错误"),
+                          ("hook_failures", "Hook 执行失败")) if changes[key] is not None))
+    return "\n".join(lines)
+
+
 def main():
     parser = argparse.ArgumentParser(description="查看 Pirten 交接状态。默认输出 JSON，仅 --record 写入脱敏记录。",
-                                     epilog="日常查看用 --brief，最近五条用 --history --limit 5 --brief。")
+                                     epilog="先用 --brief 查看当前状态。需要留存时用 --record，稍后用 --compare --brief 查看变化。")
     parser.add_argument("--thread", metavar="ID", help="项目内的会话 ID，默认使用当前会话")
     parser.add_argument("--host", type=Path, help="桌面版 codex.exe 路径，用于只读核实 Hook 状态")
     parser.add_argument("--brief", action="store_true", help="用中文显示结果和操作建议，省略路径和标识")
@@ -357,6 +444,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--record", action="store_true", help="显式记录当前会话的脱敏观测，最多 100 条")
     mode.add_argument("--history", action="store_true", help="仅列出该会话的脱敏记录")
+    mode.add_argument("--compare", action="store_true", help="只读对比当前状态与最近一条记录，不写入历史")
     args = parser.parse_args()
     tid = args.thread if args.thread is not None else os.environ.get("CODEX_THREAD_ID")
     if not relay.ID.fullmatch(tid or ""):
@@ -366,9 +454,15 @@ def main():
     if args.limit is not None and (not args.history or not 1 <= args.limit <= MAX_HISTORY):
         parser.error("--limit 仅用于 --history，请指定 1 至 100 之间的整数")
     try:
-        if args.record or args.history:
+        if args.record or args.history or args.compare:
             path = journal_path(tid)
-            if args.history:
+            if args.compare:
+                history = read_history(path)
+                status = compare_latest(inspect_status(args, tid), history)
+                if args.brief:
+                    print(brief_comparison(status))
+                    return 0
+            elif args.history:
                 status = dict(history=read_history(path)[-(args.limit or MAX_HISTORY):])
                 if args.brief:
                     print(brief_history(status["history"]))
@@ -387,6 +481,8 @@ def main():
     except StatusUnavailable:
         parser.error("无法读取会话状态，请核对项目根目录和会话 ID。仅回看记录可用 --history。")
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        if args.history or args.record or args.compare:
+            parser.error("无法读写诊断记录。请检查文件格式、大小和占用。保留原件，可单用 --brief 查看实时状态。")
         parser.error("无法读取或保存诊断。请检查项目目录、文件占用和历史记录格式。")
     print(json.dumps(status, ensure_ascii=False))
     return 0

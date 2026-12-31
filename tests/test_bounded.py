@@ -21,9 +21,9 @@ class Bounded(unittest.TestCase):
         self.config = self.f.relay("config", "--continue-mode", "both", "--continue-on-stop",
                                    "bounded", "--stop-limit", "3", "--during-requests", "2", "4", "6")
 
-    def mission(self, *args, ok=True, session=None):
+    def mission(self, *args, ok=True, session=None, mission_id="review-run"):
         cmd = [sys.executable, "-X", "utf8", "-I", "-B", str(self.script), *args,
-               "--project", str(self.project), "--id", "review-run"]
+               "--project", str(self.project), "--id", mission_id]
         if args[0] in ("claim", "complete", "checkpoint", "handoff", "resume"):
             cmd.extend(["--session", session or self.f.session])
         result = subprocess.run(cmd, env=dict(os.environ, CODEX_HOME=str(self.f.home),
